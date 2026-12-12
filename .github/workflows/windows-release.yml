@@ -1,11 +1,13 @@
 name: Windows Release
 on:
   workflow_call:
+    inputs:
+      preview: {default: false, type: boolean}
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: windows-${{ inputs.preview && 'preview' || 'release' }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   checks:
@@ -18,7 +20,7 @@ jobs:
       matrix:
         arch: [x64, arm64]
     runs-on: windows-latest
-    environment: release
+    environment: ${{ inputs.preview && 'build' || 'release' }}
     timeout-minutes: 35
     defaults:
       run:
@@ -42,13 +44,33 @@ jobs:
           }
       - name: Package Windows Setup EXE and Portable ZIP
         env:
-          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 || '' }}
-          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD || '' }}
-          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || '' }}
+          WINDOWS_PFX_BASE64: ${{ !inputs.preview && secrets.WINDOWS_PFX_BASE64 || '' }}
+          WINDOWS_PFX_PASSWORD: ${{ !inputs.preview && secrets.WINDOWS_PFX_PASSWORD || '' }}
+          WINDOWS_TIMESTAMP_URL: ${{ !inputs.preview && vars.WINDOWS_TIMESTAMP_URL || '' }}
         run: node 'clients/windows/scripts/package-release.mjs' package '${{ matrix.arch }}'
+      - name: Check unsigned Windows preview packages
+        if: inputs.preview
+        run: |
+          Set-Location test/distribution
+          $files = @(Get-ChildItem -File -Path *-portable-unsigned.zip, *-setup-unsigned.exe)
+          if ($files.Count -ne 2) { throw 'Missing preview packages' }
+          foreach ($file in $files) {
+            $expected = Get-Content -Raw -LiteralPath "$($file.FullName).sha256"
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            if ($expected.Trim() -ne "$hash  $($file.Name)") { throw 'Checksum mismatch' }
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $expected
+            if ($file.Extension -eq '.zip') {
+              $zip = [System.IO.Compression.ZipFile]::OpenRead($file.FullName)
+              try {
+                foreach ($name in 'HentaiPark.exe', 'park_ffi.dll', 'portable.flag') {
+                  if (!$zip.GetEntry($name)) { throw "Missing $name in portable ZIP" }
+                }
+              } finally { $zip.Dispose() }
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: distribution-windows-${{ matrix.arch }}
+          name: ${{ inputs.preview && 'preview' || 'distribution' }}-windows-${{ matrix.arch }}
           path: test/distribution/*
           if-no-files-found: error
           retention-days: 7

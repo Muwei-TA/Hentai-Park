@@ -19,7 +19,7 @@ jobs:
       matrix: ${{ fromJSON(inputs.matrix) }}
     runs-on: ${{ matrix.os }}
     environment: ${{ inputs.release && 'release' || 'build' }}
-    timeout-minutes: 55
+    timeout-minutes: ${{ inputs.preview && matrix.platform == 'apple' && 90 || 55 }}
     defaults:
       run: {shell: bash}
     steps:
@@ -97,9 +97,21 @@ jobs:
             grep -E "^native-code:[[:space:]]+'${abi}'[[:space:]]*$" "$RUNNER_TEMP/preview-badging"
             cp "$file" "test/distribution/HentaiPark-preview-$abi.apk"
           done
-          (cd test/distribution && for apk in *.apk; do sha256sum "$apk" > "$apk.sha256"; done)
+          cd test/distribution
+          for apk in *.apk; do sha256sum "$apk" > "$apk.sha256"; done
+          sha256sum -c ./*.sha256
+          cat *.sha256 >> "$GITHUB_STEP_SUMMARY"
       - if: matrix.platform == 'android' && (!inputs.preview || inputs.release)
         run: node tools/platform_build.mjs package '${{ matrix.platform }}' '${{ matrix.arch }}'
+      - name: Check Apple preview archives
+        if: matrix.platform == 'apple' && inputs.preview && !inputs.release
+        run: |
+          cd test/distribution
+          for archive in *.ipa *.zip; do
+            unzip -tq "$archive"
+            shasum -a 256 -c "$archive.sha256"
+          done
+          cat *.sha256 >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.preview && !inputs.release && 'preview' || 'distribution' }}-${{ matrix.platform }}

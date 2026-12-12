@@ -7,6 +7,7 @@ on:
       - 'clients/android/**'
       - 'clients/windows/**'
       - 'native/**'
+      - 'assets/runtime/**'
       - 'Cargo.*'
       - 'tools/**'
       - '.github/workflows/preview.yml'
@@ -23,7 +24,9 @@ jobs:
   native:
     uses: ./.github/workflows/build.yml
     with:
-      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"},{"platform":"apple","os":"macos-15","arch":"universal"}]}'
+      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"},{"platform":"apple","os":"macos-15-intel","arch":"universal"}]}'
       preview: true
   windows:
     uses: ./.github/workflows/windows-release.yml
+    with:
+      preview: true
