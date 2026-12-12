@@ -203,7 +203,30 @@ pub struct Session {
     pub(crate) request_headers: HeaderMap,
     pub(crate) user_agent: Option<http::HeaderValue>,
 }
+
+/// A browser call can span several waits. Never install its returned cookies
+/// after the source has been signed out, restored, or replaced.
+pub struct BrowserEpoch<'a> {
+    session: &'a Session,
+    generation: CancellationToken,
+}
+
+impl BrowserEpoch<'_> {
+    pub fn check(&self) -> Result<(), Error> {
+        if self.generation.is_cancelled() { Err(Error::Cancelled) } else { Ok(()) }
+    }
+
+    pub fn sync_verification(
+        &self, url: &Url, domains: &[String], cookies: &[String], user_agent: &str,
+    ) -> Result<(), Error> {
+        self.session.sync_verification_at(self, url, domains, cookies, user_agent)
+    }
+}
+
 impl Session {
+    pub fn browser_epoch(&self) -> Result<BrowserEpoch<'_>, Error> {
+        Ok(BrowserEpoch { session: self, generation: self.token()? })
+    }
     pub fn user_agent_string(&self) -> Option<String> {
         self.user_agent
             .as_ref()
@@ -227,6 +250,17 @@ impl Session {
         cookies: &[String],
         user_agent: &str,
     ) -> Result<(), Error> {
+        self.browser_epoch()?.sync_verification(url, domains, cookies, user_agent)
+    }
+
+    fn sync_verification_at(
+        &self,
+        epoch: &BrowserEpoch<'_>,
+        url: &Url,
+        domains: &[String],
+        cookies: &[String],
+        user_agent: &str,
+    ) -> Result<(), Error> {
         crate::policy::authorize(url, domains)?;
         if !self.purpose.credentials() || !crate::public_https(url) || cookies.len() > 1024 {
             return Err(Error::Blocked);
@@ -240,6 +274,7 @@ impl Session {
             None
         };
         let mut state = self.lock()?;
+        epoch.check()?;
         let mut next = state.jar.clone();
         let mut changed = false;
         for line in cookies {

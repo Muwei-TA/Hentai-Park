@@ -76,8 +76,27 @@ impl RemoteChapter {
             let chapter = (key.chapter_id != "_").then_some(&key.chapter_id);
             let args = json!({"id":key.work_id,"chapterId":chapter,"index":index,"token":page["token"],"retry":retry});
             let (_, reply) = catalog.invoke_installed(&key.source, "resolveImage", &[args],
-                Invocation::child(Duration::from_secs(45),token), Some(&digest)).map_err(|_| park_media::Error::Unavailable)?;
-            if reply["ok"] != true { return Err(park_media::Error::Unavailable); }
+                Invocation::child(Duration::from_secs(45),token), Some(&digest)).map_err(|error| match error {
+                    park_runtime::Error::Cancelled => park_media::Error::Cancelled,
+                    park_runtime::Error::Limit => park_media::Error::Limit,
+                    park_runtime::Error::Storage => park_media::Error::Storage,
+                    _ => park_media::Error::Unavailable,
+                })?;
+            if reply["ok"] != true {
+                // The image queue retries Unavailable. Keep explicit stops
+                // from the plugin instead of retrying a verification page.
+                if reply["error"]["status"] == 429
+                    || matches!(reply["error"]["code"].as_str(), Some("LIMIT" | "RATE_LIMITED"))
+                {
+                    return Err(park_media::Error::Limit);
+                }
+                return Err(match downloads::checked(reply) {
+                    Err(SourceFailure::ConfirmationRequired) => park_media::Error::ConfirmationRequired,
+                    Err(SourceFailure::FirewallBlocked) => park_media::Error::FirewallBlocked,
+                    Err(SourceFailure::Cancelled) => park_media::Error::Cancelled,
+                    _ => park_media::Error::Unavailable,
+                });
+            }
             let resolved = &reply["value"];
             ResolvedImage::from_page(resolved, &[&headers, &page["headers"], &resolved["headers"]])
         })

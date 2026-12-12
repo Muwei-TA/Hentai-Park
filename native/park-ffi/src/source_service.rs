@@ -262,11 +262,17 @@ impl BrowserMediaBridge {
                 document_domains.push(host.to_owned());
             }
         }
-        let cookies: Vec<serde_json::Value> = if credentials == "same-origin" {
-            self.sessions
-                .partition(source, Purpose::Source)
-                .and_then(|session| session.browser_seed(&document_domains))
-                .unwrap_or_default()
+        let session = (credentials == "same-origin")
+            .then(|| self.sessions.partition(source, Purpose::Source))
+            .transpose()?;
+        let epoch = session.as_ref().map(park_net::Session::browser_epoch).transpose()?;
+        let check = || {
+            if cancel.is_cancelled() { return Err(park_net::Error::Cancelled); }
+            if let Some(ref epoch) = epoch { epoch.check()?; }
+            Ok(())
+        };
+        let cookies: Vec<serde_json::Value> = if let Some(session) = &session {
+            session.browser_seed(&document_domains)?
                 .into_iter()
                 .map(|(address, header)| serde_json::json!({"url": address, "header": header}))
                 .collect()
@@ -288,7 +294,10 @@ impl BrowserMediaBridge {
         });
         if let Some(session) = media_session { payload["mediaSession"] = serde_json::json!(session); }
         let call = Invocation::child(Duration::from_secs(45), cancel);
-        let response = self.browser.request(source, payload, &call).map_err(|e| match e {
+        check()?;
+        let response = self.browser.request(source, payload, &call);
+        check()?;
+        let response = response.map_err(|e| match e {
             park_runtime::Error::Cancelled => park_net::Error::Cancelled,
             park_runtime::Error::Blocked => park_net::Error::Blocked,
             park_runtime::Error::Limit => park_net::Error::Limit,
@@ -307,15 +316,10 @@ impl BrowserMediaBridge {
         if !park_net::public_https(&final_url) || (redirect == "error" && &final_url != url) {
             return Err(park_net::Error::Blocked);
         }
-        if status == 403 && response["firewallBlocked"] == true {
-            return Err(park_net::Error::FirewallBlocked);
-        }
         if image_domains.is_some_and(|allowed| park_net::authorize(&final_url, allowed).is_err()) {
             return Err(park_net::Error::Blocked);
         }
-        if response["confirmationRequired"] == true {
-            return Err(park_net::Error::ConfirmationRequired);
-        }
+        park_net::browser_retry_guard(&response)?;
         let encoded = response["bodyBase64"]
             .as_str()
             .ok_or(park_net::Error::Network)?;
@@ -326,6 +330,7 @@ impl BrowserMediaBridge {
         if body.len() > limit {
             return Err(park_net::Error::Limit);
         }
+        check()?;
         Ok(park_media::BrowserResponse {
             status,
             url: final_url,
@@ -627,9 +632,12 @@ impl RouteHost {
             };
             Some(Url::parse(&url).map_err(|_| SourceFailure::Unavailable)?)
         };
-        let transport =
-            Arc::new(Transport::with_system_trust(proxy, system_roots).map_err(|_| SourceFailure::Unavailable)?);
         let runtime = playback_runtime()?;
+        let transport = Arc::new(
+            Transport::with_system_trust(proxy, system_roots)
+                .map_err(|_| SourceFailure::Unavailable)?
+                .with_runtime(&runtime),
+        );
         Ok(Arc::new(Self {
             cache: cache.into(),
             sessions,

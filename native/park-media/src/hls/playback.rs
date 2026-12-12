@@ -117,6 +117,20 @@ pub(super) fn empty(code: StatusCode) -> Response<Body> {
         .body(Body::empty())
         .unwrap()
 }
+pub(super) fn upstream_error(error: Error) -> Response<Body> {
+    match error {
+        Error::Cancelled => empty(StatusCode::GONE),
+        Error::ConfirmationRequired | Error::FirewallBlocked => empty(StatusCode::FORBIDDEN),
+        Error::RateLimited(wait) => Response::builder()
+            .status(wait.status)
+            .header(header::RETRY_AFTER, wait.remaining())
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap(),
+        _ => empty(StatusCode::BAD_GATEWAY),
+    }
+}
+
 async fn serve(State(s): State<Arc<HlsRoute>>, request: Request) -> Response<Body> {
     if s.stop.is_cancelled()
         || request.uri().query().is_some()
@@ -171,8 +185,7 @@ async fn serve(State(s): State<Arc<HlsRoute>>, request: Request) -> Response<Bod
         };
         match windows.resource(index, init).await {
             Ok(bytes) => ("video/mp4", bytes),
-            Err(Error::Cancelled) => return empty(StatusCode::GONE),
-            Err(_) => return empty(StatusCode::BAD_GATEWAY),
+            Err(error) => return upstream_error(error),
         }
     } else {
         let Some((track, name)) = path.split_once('/') else {
@@ -205,8 +218,7 @@ async fn serve(State(s): State<Arc<HlsRoute>>, request: Request) -> Response<Bod
         let _permit = tokio::select! {biased;_=s.stop.cancelled()=>return empty(StatusCode::GONE),p=s.permits.acquire()=>p};
         let data = match s.client.segment(&track.url, segment, false, &s.stop).await {
             Ok(v) => v,
-            Err(Error::Cancelled) => return empty(StatusCode::GONE),
-            Err(_) => return empty(StatusCode::BAD_GATEWAY),
+            Err(error) => return upstream_error(error),
         };
         (
             if segment.kind == Kind::TransportStream {

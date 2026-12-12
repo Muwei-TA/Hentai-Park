@@ -21,7 +21,7 @@ pub struct HlsClient {
     browser: Option<Arc<dyn crate::BrowserFetcher>>,
     source: String,
     browser_session: String,
-    access_failure: Mutex<Option<Error>>,
+    access_failures: Mutex<Vec<(String, park_net::Error)>>,
     session: Session,
     grant: VideoSource,
     keys: Mutex<HashMap<Url, [u8; 16]>>,
@@ -59,7 +59,7 @@ impl HlsClient {
             browser,
             source,
             browser_session: NEXT_BROWSER_SESSION.fetch_add(1, Ordering::Relaxed).to_string(),
-            access_failure: Mutex::default(),
+            access_failures: Mutex::default(),
             session,
             grant,
             keys: Mutex::default(),
@@ -76,11 +76,63 @@ impl HlsClient {
                         .any(|d| h == d || h.strip_suffix(d).is_some_and(|s| s.ends_with('.')))
                 }))
     }
-    pub fn check_stream(&self) -> Result<()> {
-        match *self.access_failure.lock().map_err(|_| Error::Unavailable)? {
-            Some(error) => Err(error),
-            None => Ok(()),
+    fn media_error(error: park_net::Error) -> Error {
+        match error {
+            park_net::Error::Cancelled => Error::Cancelled,
+            park_net::Error::FirewallBlocked => Error::FirewallBlocked,
+            park_net::Error::ConfirmationRequired => Error::ConfirmationRequired,
+            park_net::Error::RateLimited(wait) => Error::RateLimited(wait),
+            park_net::Error::Limit => Error::Limit,
+            _ => Error::Unavailable,
         }
+    }
+
+    fn active(error: park_net::Error) -> bool {
+        match error {
+            park_net::Error::RateLimited(wait) => wait.remaining() > 0,
+            park_net::Error::FirewallBlocked | park_net::Error::ConfirmationRequired => true,
+            _ => false,
+        }
+    }
+
+    // One entry per affected HTTPS host, local to this playback session.
+    // Never hold the lock over network I/O or extend a cooldown on a local hit.
+    fn remember(&self, url: &Url, error: park_net::Error) -> park_net::Error {
+        if !Self::active(error) { return error; }
+        let Some(host) = url.host_str() else { return error };
+        if let Ok(mut failures) = self.access_failures.lock() {
+            failures.retain(|(_, e)| Self::active(*e));
+            if let Some(i) = failures.iter().position(|(name, _)| name == host) {
+                if let park_net::Error::RateLimited(new) = error {
+                    match failures[i].1 {
+                        park_net::Error::RateLimited(old) if old.remaining() < new.remaining() => (),
+                        prior => return prior,
+                    }
+                }
+                failures.remove(i);
+            }
+            // Bound state even for playlists rotating through arbitrary CDNs.
+            if failures.len() >= 16 { failures.remove(0); }
+            failures.push((host.to_owned(), error));
+        }
+        error
+    }
+
+    fn check_host(&self, url: &Url) -> std::result::Result<(), park_net::Error> {
+        let host = url.host_str().ok_or(park_net::Error::Blocked)?;
+        let failures = self.access_failures.lock().map_err(|_| park_net::Error::Storage)?;
+        if let Some((_, error)) = failures.iter().find(|(name, e)| name == host && Self::active(*e)) {
+            return Err(*error);
+        }
+        Ok(())
+    }
+
+    pub fn check_stream(&self) -> Result<()> {
+        let failures = self.access_failures.lock().map_err(|_| Error::Unavailable)?;
+        if let Some((_, error)) = failures.iter().rev().find(|(_, e)| Self::active(*e)) {
+            return Err(Self::media_error(*error));
+        }
+        Ok(())
     }
 
     async fn bytes(
@@ -88,6 +140,7 @@ impl HlsClient {
         url: &Url,
         limit: usize,
         token: &CancellationToken,
+        retries: &mut MediaReadRetries,
     ) -> Result<(Url, Vec<u8>)> {
         if !self.authorized(url) {
             return Err(Error::Unavailable);
@@ -98,9 +151,12 @@ impl HlsClient {
                 headers.insert(k.clone(), v.clone());
             }
         }
-        MediaReadRetries::default()
+        retries
             .read(token, || async {
                 if let Some(origin) = &self.grant.browser_origin {
+                    if let Err(error @ park_net::Error::RateLimited(_)) = self.check_host(url) {
+                        return Err(error);
+                    }
                     let browser = self.browser.clone().ok_or(park_net::Error::Blocked)?;
                     let source = self.source.clone();
                     let browser_session = self.browser_session.clone();
@@ -120,10 +176,15 @@ impl HlsClient {
                     let fetched = tokio::select! {
                         biased;
                         _ = token.cancelled() => return Err(park_net::Error::Cancelled),
-                        res = join => res.map_err(|_| park_net::Error::Network)??,
+                        res = join => res.map_err(|_| park_net::Error::Network)?
+                            .map_err(|e| self.remember(url, e))?,
                     };
                     let status = http::StatusCode::from_u16(fetched.status)
                         .map_err(|_| park_net::Error::Blocked)?;
+                    if status == http::StatusCode::TOO_MANY_REQUESTS {
+                        park_net::retry_guard(fetched.status, &HeaderMap::new())
+                            .map_err(|e| self.remember(url, e))?;
+                    }
                     if transient_status(status) {
                         return Err(park_net::Error::Network);
                     }
@@ -145,15 +206,18 @@ impl HlsClient {
                 };
                 let mut response = self
                     .transport
-                    .open_media(
+                    .open_media_checked(
                         &self.session,
                         &self.grant.domains,
                         request,
                         Duration::from_secs(60),
                         token,
                         self.grant.session_scope,
+                        Some(&|target| self.check_host(target)),
                     )
                     .await?;
+                park_net::retry_guard(response.status.as_u16(), &response.headers)
+                    .map_err(|e| self.remember(&response.url, e))?;
                 if transient_status(response.status) {
                     return Err(park_net::Error::Network);
                 }
@@ -175,22 +239,9 @@ impl HlsClient {
                 Ok((response.url, bytes))
             })
             .await
-            .map_err(|error| match error {
-                park_net::Error::Cancelled => Error::Cancelled,
-                park_net::Error::FirewallBlocked => Error::FirewallBlocked,
-                park_net::Error::ConfirmationRequired => Error::ConfirmationRequired,
-                park_net::Error::Limit => Error::Limit,
-                _ => Error::Unavailable,
-            })
-            .inspect_err(|error| {
-                if matches!(error, Error::FirewallBlocked | Error::ConfirmationRequired) {
-                    if let Ok(mut failure) = self.access_failure.lock() {
-                        *failure = Some(*error);
-                    }
-                }
-            })
+            .map_err(Self::media_error)
     }
-    async fn playlist(&self, url: &Url, live: bool, token: &CancellationToken) -> Result<Playlist> {
+    async fn playlist(&self, url: &Url, live: bool, token: &CancellationToken, retries: &mut MediaReadRetries) -> Result<Playlist> {
         if token.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -198,7 +249,8 @@ impl HlsClient {
         {
             Playlist::Media(prepared.playlist.clone())
         } else {
-            let (base, body) = self.bytes(url, MANIFEST_LIMIT, token).await?;
+            self.check_host(url).map_err(Self::media_error)?;
+            let (base, body) = self.bytes(url, MANIFEST_LIMIT, token, retries).await?;
             parse(&body, &base, live)?
         };
         let ok = match &parsed {
@@ -223,7 +275,7 @@ impl HlsClient {
         live: bool,
         token: &CancellationToken,
     ) -> Result<Vec<VideoSource>> {
-        let Playlist::Master(list) = self.playlist(&self.grant.url, live, token).await? else {
+        let Playlist::Master(list) = self.playlist(&self.grant.url, live, token, &mut MediaReadRetries::default()).await? else {
             return Ok(vec![self.grant.clone()]);
         };
         let preferred = list
@@ -255,7 +307,7 @@ impl HlsClient {
         live: bool,
         token: &CancellationToken,
     ) -> Result<MediaList> {
-        match self.playlist(url, live, token).await? {
+        match self.playlist(url, live, token, &mut MediaReadRetries::default()).await? {
             Playlist::Media(media) => Ok(media),
             Playlist::Master(_) => Err(Error::Unavailable),
         }
@@ -266,8 +318,10 @@ impl HlsClient {
     pub fn audio_url(&self) -> Option<&Url> {
         self.grant.audio.as_ref()
     }
-    async fn read_once(&self, segment: &Segment, token: &CancellationToken) -> Result<Vec<u8>> {
-        let (_, body) = self.bytes(&segment.url, SEGMENT_LIMIT, token).await?;
+    async fn read_once(&self, segment: &Segment, token: &CancellationToken, retries: &mut MediaReadRetries) -> Result<Vec<u8>> {
+        if token.is_cancelled() { return Err(Error::Cancelled); }
+        self.check_host(&segment.url).map_err(Self::media_error)?;
+        let (_, body) = self.bytes(&segment.url, SEGMENT_LIMIT, token, retries).await?;
         let key = if let Some(enc) = &segment.encryption {
             let hit = self
                 .keys
@@ -284,7 +338,9 @@ impl HlsClient {
             let key = if let Some(value) = prepared.or(hit) {
                 value
             } else {
-                let (_, data) = self.bytes(&enc.url, 16, token).await?;
+                if token.is_cancelled() { return Err(Error::Cancelled); }
+                self.check_host(&enc.url).map_err(Self::media_error)?;
+                let (_, data) = self.bytes(&enc.url, 16, token, retries).await?;
                 let value = <[u8; 16]>::try_from(data).map_err(|_| Error::Unavailable)?;
                 let mut keys = self.keys.lock().map_err(|_| Error::Storage)?;
                 if keys.len() >= 128 {
@@ -312,8 +368,8 @@ impl HlsClient {
         }
         decoded
     }
-    async fn candidates(&self, segment: &Segment, token: &CancellationToken) -> Result<Vec<u8>> {
-        match self.read_once(segment, token).await {
+    async fn candidates(&self, segment: &Segment, token: &CancellationToken, retries: &mut MediaReadRetries) -> Result<Vec<u8>> {
+        match self.read_once(segment, token, retries).await {
             Err(Error::Unavailable) => (),
             result => return result,
         }
@@ -322,7 +378,10 @@ impl HlsClient {
             .host_str()
             .and_then(|h| self.grant.fallback.get(h))
         {
-            for name in names {
+            for (index, name) in names.iter().enumerate() {
+                if Some(name.as_str()) == segment.url.host_str() || names[..index].contains(name) {
+                    continue;
+                }
                 let mut next = segment.clone();
                 next.url
                     .set_host(Some(name))
@@ -334,7 +393,7 @@ impl HlsClient {
                             .map_err(|_| Error::Unavailable)?;
                     }
                 }
-                match self.read_once(&next, token).await {
+                match self.read_once(&next, token, retries).await {
                     Err(Error::Unavailable) => (),
                     result => return result,
                 }
@@ -349,25 +408,29 @@ impl HlsClient {
         live: bool,
         token: &CancellationToken,
     ) -> Result<Vec<u8>> {
-        match self.candidates(segment, token).await {
+        // Manifest refresh, key reads and mirrors share this segment's two
+        // recovery attempts. Live playback never replays an old manifest.
+        let mut retries = MediaReadRetries::default();
+        match self.candidates(segment, token, &mut retries).await {
             Err(Error::Unavailable) if !live => (),
             res => return res,
         }
-        for _ in 0..2 {
+        let prepared = self.grant.prepared.as_ref().is_some_and(|p| &p.url == playlist);
+        // An immutable prepared list cannot rotate an unencrypted segment.
+        if prepared && segment.encryption.is_none() {
+            return Err(Error::Unavailable);
+        }
+        while retries.take_retry() {
             let mut refresh = playlist.clone();
-            let counter = self.refresh.fetch_add(1, Ordering::Relaxed) % 3;
-            if self
-                .grant
-                .prepared
-                .as_ref()
-                .is_none_or(|p| &p.url != playlist)
-            {
+            if !prepared {
+                let counter = self.refresh.fetch_add(1, Ordering::Relaxed) % 3;
                 refresh
                     .query_pairs_mut()
                     .append_pair("__park_refresh", &counter.to_string());
             }
-            let list = match self.media(&refresh, false, token).await {
-                Ok(v) => v,
+            let list = match self.playlist(&refresh, false, token, &mut retries).await {
+                Ok(Playlist::Media(v)) => v,
+                Ok(Playlist::Master(_)) => continue,
                 Err(Error::Unavailable) => continue,
                 Err(e) => return Err(e),
             };
@@ -383,7 +446,11 @@ impl HlsClient {
             else {
                 continue;
             };
-            match self.candidates(next, token).await {
+            // An encrypted segment may still need a rotated key.
+            if next == segment && next.encryption.is_none() {
+                continue;
+            }
+            match self.candidates(next, token, &mut retries).await {
                 Err(Error::Unavailable) => continue,
                 res => return res,
             }
@@ -433,7 +500,7 @@ mod browser_session_tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let url = Url::parse("https://media.example.com/demo.m3u8").unwrap();
         let token = CancellationToken::new();
-        let read = || runtime.block_on(first.bytes(&url, 1024, &token));
+        let read = || runtime.block_on(first.bytes(&url, 1024, &token, &mut MediaReadRetries::default()));
         assert_eq!(read().unwrap().1, b"demo");
         assert_eq!(browser.1.load(Ordering::SeqCst), 2);
         assert_eq!(read(), Err(Error::ConfirmationRequired));

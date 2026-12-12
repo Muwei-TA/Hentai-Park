@@ -81,6 +81,7 @@ impl From<park_net::Error> for Error {
             park_net::Error::Cancelled => Self::Cancelled,
             park_net::Error::Timeout => Self::Timeout,
             park_net::Error::Storage => Self::Storage,
+            park_net::Error::RateLimited(_) => Self::Limit,
             park_net::Error::Connection => Self::Connection,
             park_net::Error::Dns => Self::Dns,
             park_net::Error::Tls | park_net::Error::Network | park_net::Error::Limit => {
@@ -101,7 +102,7 @@ pub struct NativeHost {
     session: Session,
     transport: Arc<Transport>,
     browser: Option<Arc<dyn BrowserTransport>>,
-    io: tokio::runtime::Runtime,
+    io: Arc<tokio::runtime::Runtime>,
 }
 impl NativeHost {
     pub fn open(
@@ -146,10 +147,7 @@ impl NativeHost {
             None => checkpoint,
         };
         session.restored(stamp)?;
-        let io = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| Error::Network)?;
+        let io = transport.worker_runtime()?;
         Ok(Self {
             root: root.to_owned(),
             owner: owner.to_owned(),
@@ -331,6 +329,14 @@ impl NativeHost {
         }
         let timeout = Duration::from_millis(args["timeout"].as_u64().unwrap_or(30_000))
             .min(call.remaining());
+        let start = std::time::Instant::now();
+        let remaining = || timeout.saturating_sub(start.elapsed()).min(call.remaining());
+        let epoch = self.session.browser_epoch()?;
+        let check = || -> Result<(), Error> {
+            call.check()?;
+            epoch.check()?;
+            Ok(())
+        };
         let cookies: Vec<Value> = self
             .session
             .browser_seed(&self.domains)?
@@ -362,26 +368,30 @@ impl NativeHost {
         if !self.confirmation.is_null() && read_adult_confirmed(&self.root) {
             payload["confirmation"] = self.confirmation.clone();
         }
-        call.check()?;
+        check()?;
         let replayable = (matches!(method, Method::GET | Method::HEAD) && body.is_none())
             || (method == Method::POST && args["readOnly"] == true && body.is_some());
         let max_attempts = if replayable { 3 } else { 1 };
         let mut response = None;
         let mut reset_context = false;
         for attempt in 0..max_attempts {
-            call.check()?;
+            check()?;
             if attempt > 0 {
                 let delay = Duration::from_millis(500 * attempt);
-                if call.remaining() <= delay { return Err(Error::Timeout); }
+                if remaining() <= delay { return Err(Error::Timeout); }
                 for _ in 0..delay.as_millis() / 50 {
                     std::thread::sleep(Duration::from_millis(50));
-                    call.check()?;
+                    check()?;
                 }
                 payload["resetContext"] = json!(reset_context);
             }
+            let left = remaining();
+            if left.is_zero() { return Err(Error::Timeout); }
+            payload["timeoutMs"] = json!(left.as_millis().clamp(1, u128::from(u32::MAX)));
             match browser.request(&self.owner, payload.clone(), call) {
                 Ok(value) if attempt + 1 < max_attempts
-                    && value["confirmationRequired"] != true
+                    && park_net::browser_retry_guard(&value).is_ok()
+                    && remaining() > Duration::from_millis(500 * (attempt + 1))
                     && matches!(value["status"].as_u64(), Some(408 | 500 | 502 | 503 | 504)) => {
                     reset_context = false;
                 }
@@ -393,7 +403,7 @@ impl NativeHost {
             }
         }
         let response = response.ok_or(Error::Network)?;
-        call.check()?;
+        check()?;
         let status = response["status"].as_u64().ok_or(Error::Network)?;
         let final_url = Url::parse(response["url"].as_str().ok_or(Error::Network)?)
             .map_err(|_| Error::Network)?;
@@ -417,7 +427,7 @@ impl NativeHost {
             .collect();
         let returned_ua = response["userAgent"].as_str().unwrap_or("");
         if !returned_cookies.is_empty() || !returned_ua.is_empty() {
-            let _ = self.session.sync_browser_verification(
+            let _ = epoch.sync_verification(
                 &final_url,
                 &self.domains,
                 &returned_cookies,
@@ -453,6 +463,7 @@ impl NativeHost {
             charset.decode(&bytes).0.into_owned()
         };
         let headers = response["headers"].clone();
+        check()?;
         Ok(json!({"status": status, "url": final_url.as_str(), "body": body, "headers": headers,
             "confirmationRequired": response["confirmationRequired"] == true,
             "firewallBlocked": status == 403 && response["firewallBlocked"] == true}))

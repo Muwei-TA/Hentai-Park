@@ -1,5 +1,5 @@
 use super::{
-    playback::{empty, resource_response, MASTER},
+    playback::{empty, resource_response, upstream_error, MASTER},
     HlsClient, Kind, MediaList, Result, Segment,
 };
 use crate::loopback::{Listener, PlaybackRoute};
@@ -150,7 +150,7 @@ async fn serve(State(s): State<Arc<Live>>, req: Request) -> Response<Body> {
         };
         match s.client.segment(url, &segment, true, &s.stop).await {
             Ok(bytes) => resource_response(&req, content, bytes.into()),
-            Err(_) => empty(StatusCode::BAD_GATEWAY),
+            Err(error) => upstream_error(error),
         }
     } else {
         match s.client.media(url, true, &s.stop).await {
@@ -159,7 +159,7 @@ async fn serve(State(s): State<Arc<Live>>, req: Request) -> Response<Body> {
                 "application/vnd.apple.mpegurl",
                 registry.refresh(list, name).into(),
             ),
-            Err(_) => empty(StatusCode::BAD_GATEWAY),
+            Err(error) => upstream_error(error),
         }
     }
 }

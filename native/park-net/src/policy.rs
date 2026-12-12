@@ -3,6 +3,73 @@ use http::{header, HeaderMap, Method, StatusCode};
 use std::net::IpAddr;
 use url::Url;
 
+fn challenge_header(value: &str) -> bool {
+    value.split(',').any(|part| part.trim().eq_ignore_ascii_case("challenge"))
+}
+
+/// A server cooldown, separate from local response size or decoding limits.
+/// Store the duration rather than adding untrusted seconds to an Instant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cooldown {
+    pub status: u16,
+    received: std::time::Instant,
+    seconds: u64,
+}
+
+impl Cooldown {
+    pub fn remaining(&self) -> u64 {
+        self.seconds.saturating_sub(self.received.elapsed().as_secs())
+    }
+}
+
+fn cooldown(status: u16, retry_after: Option<&str>) -> Result<(), Error> {
+    use cookie::time::{format_description::well_known::Rfc2822, OffsetDateTime};
+    if status != 429 && (status < 400 || retry_after.is_none()) {
+        return Ok(());
+    }
+    let seconds = retry_after.and_then(|raw| {
+        let value = raw.trim();
+        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(value.parse().unwrap_or(u64::MAX));
+        }
+        let date = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+        let delta = date.unix_timestamp().saturating_sub(OffsetDateTime::now_utc().unix_timestamp());
+        Some(delta.max(0) as u64)
+    }).unwrap_or(5);
+    Err(Error::RateLimited(Cooldown { status, seconds, received: std::time::Instant::now() }))
+}
+
+pub fn retry_guard(status: u16, headers: &HeaderMap) -> Result<(), Error> {
+    if headers.get_all("cf-mitigated").iter().any(|v| v.to_str().is_ok_and(challenge_header)) {
+        return Err(Error::ConfirmationRequired);
+    }
+    cooldown(status, headers.get(header::RETRY_AFTER).map(|v| v.to_str().unwrap_or("")))
+}
+
+pub fn browser_retry_guard(response: &serde_json::Value) -> Result<(), Error> {
+    if response["firewallBlocked"] == true {
+        return Err(Error::FirewallBlocked);
+    }
+    if response["confirmationRequired"] == true {
+        return Err(Error::ConfirmationRequired);
+    }
+    let status = response["status"].as_u64().filter(|s| (100..=599).contains(s)).ok_or(Error::Blocked)?;
+    let mut retry_after = None;
+    if let Some(headers) = response["headers"].as_object() {
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("cf-mitigated")
+                && value.as_str().is_some_and(challenge_header)
+            {
+                return Err(Error::ConfirmationRequired);
+            }
+            if name.eq_ignore_ascii_case("retry-after") {
+                retry_after = Some(value.as_str().unwrap_or(""));
+            }
+        }
+    }
+    cooldown(status as u16, retry_after)
+}
+
 pub fn public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => {

@@ -3,21 +3,25 @@ use std::{future::Future, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
-pub(crate) struct MediaReadRetries(u8);
+pub(crate) struct MediaReadRetries(park_net::ReadBudget);
 
 impl MediaReadRetries {
+    pub(crate) fn take_retry(&mut self) -> bool {
+        self.0.take_retry().is_some()
+    }
+
     pub(crate) async fn wait(
         &mut self,
         error: Error,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        if !matches!(error, Error::Network | Error::Connection | Error::Timeout) || self.0 >= 2 {
+        if !matches!(error, Error::Network | Error::Connection | Error::Timeout) {
             return Err(error);
         }
-        self.0 += 1;
+        let attempt = self.0.take_retry().ok_or(error)?;
         tokio::select! { biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            _ = tokio::time::sleep(Duration::from_millis(400 * u64::from(self.0))) => Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))) => Ok(()),
         }
     }
 

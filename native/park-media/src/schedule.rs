@@ -47,6 +47,14 @@ struct State {
     sessions: HashMap<String, usize>,
     browsers: usize,
 }
+impl State {
+    fn has_capacity(&self, route: &Route) -> bool {
+        self.hosts.get(&route.host).copied().unwrap_or(0) < self.per_host
+            && route.browser_session.as_ref().is_none_or(|id| {
+                self.browsers < 4 && self.sessions.get(id).copied().unwrap_or(0) < 2
+            })
+    }
+}
 pub struct ImagePool {
     state: Mutex<State>,
     maximum: usize,
@@ -105,23 +113,31 @@ impl ImagePool {
         {
             state.cache.remove(&key);
         }
+        let mut dispatch = false;
         let finished = if let Some(entry) = state.cache.get_mut(&key) {
             entry.last = ordinal;
             Arc::new((Mutex::new(Some(Ok(entry.value.clone()))), Condvar::new()))
         } else {
-            let job = state.jobs.entry(key.clone()).or_insert_with(|| Job {
-                count: [0; 3],
-                ordinal,
-                route,
-                action: Some(Box::new(action)),
-                token: CancellationToken::new(),
-                finished: Arc::new((Mutex::new(None), Condvar::new())),
+            let available = state.active < self.maximum && state.has_capacity(&route);
+            let job = state.jobs.entry(key.clone()).or_insert_with(|| {
+                dispatch = available;
+                Job {
+                    count: [0; 3],
+                    ordinal,
+                    route,
+                    action: Some(Box::new(action)),
+                    token: CancellationToken::new(),
+                    finished: Arc::new((Mutex::new(None), Condvar::new())),
+                }
             });
             job.count[priority as usize] += 1;
             job.finished.clone()
         };
         drop(state);
-        self.schedule();
+        // Existing jobs are considered on completion or a limit change.
+        if dispatch {
+            self.schedule();
+        }
         ImageTicket {
             pool: self.clone(),
             key,
@@ -135,13 +151,7 @@ impl ImagePool {
             let chosen = state
                 .jobs
                 .iter()
-                .filter(|(_, j)| {
-                    j.action.is_some()
-                        && state.hosts.get(&j.route.host).copied().unwrap_or(0) < state.per_host
-                        && j.route.browser_session.as_ref().is_none_or(|id| {
-                            state.browsers < 4 && state.sessions.get(id).copied().unwrap_or(0) < 2
-                        })
-                })
+                .filter(|(_, job)| job.action.is_some() && state.has_capacity(&job.route))
                 .min_by_key(|(_, j)| {
                     (
                         if state.preferred >= 8 {

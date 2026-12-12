@@ -78,6 +78,7 @@ pub enum Error {
     Cancelled,
     FirewallBlocked,
     ConfirmationRequired,
+    RateLimited(park_net::Cooldown),
     InvalidImage,
     Unavailable,
     Limit,

@@ -150,6 +150,7 @@ impl Source {
                 self.session_scope,
             )
             .await?;
+        park_net::retry_guard(res.status.as_u16(), &res.headers)?;
         if crate::read_retry::transient_status(res.status) {
             return Err(park_net::Error::Network);
         }
@@ -164,10 +165,11 @@ impl Source {
     }
 }
 fn net_error(e: park_net::Error) -> Error {
-    if e == park_net::Error::Cancelled {
-        Error::Cancelled
-    } else {
-        Error::Unavailable
+    match e {
+        park_net::Error::Cancelled => Error::Cancelled,
+        park_net::Error::FirewallBlocked => Error::FirewallBlocked,
+        park_net::Error::ConfirmationRequired => Error::ConfirmationRequired,
+        _ => Error::Unavailable,
     }
 }
 struct RouteState {

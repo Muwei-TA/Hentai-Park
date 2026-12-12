@@ -1,7 +1,7 @@
 use crate::{prepare, BrowserFetcher, Error, ImageAsset, ImageKey, ImagePool, ImageTicket, PageFile, Priority, Route};
 use http::{header, HeaderMap, Method};
-use park_net::{Request, Session, Transport};
-use std::collections::HashSet;
+use park_net::{ReadBudget, Request, Session, Transport};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -304,22 +304,36 @@ impl RemoteImages {
                     return Ok(asset);
                 }
             }
-            let io = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| Error::Unavailable)?;
+            let io = loader.transport.worker_runtime().map_err(|_| Error::Unavailable)?;
             let mut last = Error::Unavailable;
-            for retry in 0..3 {
+            let mut next_attempt = HashMap::new();
+            let mut previous_headers = HeaderMap::new();
+            let mut backoff = false;
+            // Only this loop retries. A dynamic source can renew an expired
+            // URL on either retry, without multiplying transport attempts.
+            for retry in 0..=ReadBudget::MAX_RETRIES {
                 if token.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
+                if backoff {
+                    io.block_on(async {
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => Err(Error::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_millis(150 * u64::from(retry))) => Ok(()),
+                        }
+                    })?;
+                } else if retry > 0 && disk.is_some() {
+                    break;
+                }
+                backoff = false;
                 let resolved = match resolve(retry, token) {
                     Ok(v) => v,
-                    Err(Error::Cancelled) => return Err(Error::Cancelled),
-                    Err(e) => {
+                    Err(e @ Error::Unavailable) => {
                         last = e;
                         continue;
                     }
+                    Err(e) => return Err(e),
                 };
                 let mut headers = HeaderMap::new();
                 for name in [
@@ -353,11 +367,18 @@ impl RemoteImages {
                         headers.insert(name, value.clone());
                     }
                 }
+                if headers != previous_headers {
+                    next_attempt.clear();
+                }
                 for url in resolved.urls {
                     if !park_net::public_image_https(&url) {
                         last=Error::Unavailable;
                         continue;
                     }
+                    if next_attempt.get(&url).is_some_and(|next| *next > retry) {
+                        continue;
+                    }
+                    let mut transient = false;
                     let host = url.host_str().unwrap_or_default().to_owned();
                     let browser_spec = loader
                         .image_network
@@ -370,30 +391,33 @@ impl RemoteImages {
                             .lock()
                             .is_ok_and(|routes| routes.contains(&(loader.source.clone(), host.clone())));
                     if !prefer_browser {
-                        match Self::fetch_native(&loader, &io, &url, &headers, strips, crop, disk.as_ref(), token) {
+                        match Self::fetch_native(&loader, &io, &url, &headers, strips, crop, disk.as_ref(), token, &mut transient) {
                             Ok(asset) => return Ok(asset),
-                            Err(Error::Cancelled) => return Err(Error::Cancelled),
-                            Err(Error::Storage) => return Err(Error::Storage),
-                            Err(err) => last = err,
+                            Err(e @ (Error::Unavailable | Error::InvalidImage)) => last = e,
+                            Err(e) => return Err(e),
                         }
                     }
                     if let (Some(browser), Some(spec)) = (&loader.browser, browser_spec) {
                         if token.is_cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        match Self::fetch_browser(&loader, browser, spec, &url, &headers, strips, crop, disk.as_ref(), token) {
+                        match Self::fetch_browser(&loader, browser, spec, &url, &headers, strips, crop, disk.as_ref(), token, &mut transient) {
                             Ok(asset) => {
                                 if let Ok(mut routes) = loader.browser_routes.lock() {
                                     routes.insert((loader.source.clone(), host));
                                 }
                                 return Ok(asset);
                             }
-                            Err(Error::Cancelled) => return Err(Error::Cancelled),
-                            Err(Error::Storage) => return Err(Error::Storage),
-                            Err(err) => last = err,
+                            Err(e @ (Error::Unavailable | Error::InvalidImage)) => last = e,
+                            Err(e) => return Err(e),
                         }
                     }
+                    // A permanent failure can recover only at a different URL
+                    // or after the resolver changes the permitted headers.
+                    backoff |= transient;
+                    next_attempt.insert(url, if transient { retry + 1 } else { u8::MAX });
                 }
+                previous_headers = headers;
             }
             Err(last)
         })
@@ -409,6 +433,7 @@ impl RemoteImages {
         crop: bool,
         disk: Option<&crate::image_disk::ImageCacheEntry>,
         token: &CancellationToken,
+        transient: &mut bool,
     ) -> Result<ImageAsset, Error> {
         let req = Request {
             url: url.clone(),
@@ -418,20 +443,35 @@ impl RemoteImages {
             connect_address: None,
             follow_redirects: true,
         };
-        let result = io.block_on(loader.transport.execute(
+        let response = io.block_on(loader.transport.execute_with_budget(
             &loader.session,
             &loader.domains,
             req,
             20 * 1024 * 1024,
             Duration::from_secs(30),
             token,
-        ));
-        let response = match result {
-            Ok(r) if r.status.is_success() => r,
-            Err(park_net::Error::Cancelled) => return Err(Error::Cancelled),
-            _ => return Err(Error::Unavailable),
-        };
+            &mut ReadBudget::single_attempt(),
+        )).map_err(|error| {
+            *transient = matches!(error, park_net::Error::Network | park_net::Error::Connection | park_net::Error::Timeout);
+            Self::network_error(error)
+        })?;
+        park_net::retry_guard(response.status.as_u16(), &response.headers).map_err(Self::network_error)?;
+        if !response.status.is_success() {
+            *transient = crate::read_retry::transient_status(response.status);
+            return Err(Error::Unavailable);
+        }
         Self::prepare_bytes(loader, response.body.as_ref(), strips, crop, disk, token)
+    }
+
+    fn network_error(error: park_net::Error) -> Error {
+        match error {
+            park_net::Error::Cancelled => Error::Cancelled,
+            park_net::Error::FirewallBlocked => Error::FirewallBlocked,
+            park_net::Error::ConfirmationRequired => Error::ConfirmationRequired,
+            park_net::Error::Limit | park_net::Error::RateLimited(_) => Error::Limit,
+            park_net::Error::Storage => Error::Storage,
+            _ => Error::Unavailable,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,26 +485,27 @@ impl RemoteImages {
         crop: bool,
         disk: Option<&crate::image_disk::ImageCacheEntry>,
         token: &CancellationToken,
+        transient: &mut bool,
     ) -> Result<ImageAsset, Error> {
         let header_pairs: Vec<(String, String)> = headers
             .iter()
             .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_owned(), s.to_owned())))
             .collect();
-        let response = match browser.fetch_image(
-            &loader.source,
-            &spec.origin,
-            &loader.domains,
-            &spec.domains,
-            url,
-            &header_pairs,
-            20 * 1024 * 1024,
-            spec.include_credentials,
-            token,
-        ) {
-            Ok(r) if (200..300).contains(&r.status) => r,
-            Err(park_net::Error::Cancelled) => return Err(Error::Cancelled),
-            _ => return Err(Error::Unavailable),
-        };
+        let response = browser.fetch_image(
+            &loader.source, &spec.origin, &loader.domains, &spec.domains,
+            url, &header_pairs, 20 * 1024 * 1024, spec.include_credentials, token,
+        ).map_err(|error| {
+            *transient |= matches!(error, park_net::Error::Network | park_net::Error::Connection);
+            Self::network_error(error)
+        })?;
+        if response.status == 429 {
+            return Err(Error::Limit);
+        }
+        if !(200..300).contains(&response.status) {
+            *transient |= http::StatusCode::from_u16(response.status)
+                .is_ok_and(crate::read_retry::transient_status);
+            return Err(Error::Unavailable);
+        }
         Self::prepare_bytes(loader, &response.body, strips, crop, disk, token)
     }
 
@@ -618,6 +659,7 @@ mod tests {
                             false,
                             None,
                             token,
+                            &mut false,
                         )
                     }
                 },
@@ -667,6 +709,7 @@ mod tests {
             false,
             None,
             &token,
+            &mut false,
         )
         .unwrap();
         assert_eq!(*browser.last_credentials.lock().unwrap(), Some(false));

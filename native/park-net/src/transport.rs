@@ -47,10 +47,13 @@ enum HostScope {
     PublicResource,
 }
 
+type MediaCheck<'a> = &'a (dyn Fn(&Url) -> Result<(), Error> + Sync);
+
 pub struct Transport {
     pub(crate) tls: Arc<ClientConfig>,
     pub(crate) proxy: Option<Url>,
     pool: Arc<Mutex<ConnectionPool>>,
+    runtime: std::sync::Weak<tokio::runtime::Runtime>,
 }
 #[derive(Clone)]
 pub struct Request {
@@ -68,8 +71,30 @@ pub struct Response {
     pub url: Url,
 }
 
+/// Two recovery attempts per logical read, shared with URL refreshes.
+#[derive(Default)]
+pub struct ReadBudget(u8);
+impl ReadBudget {
+    pub const MAX_RETRIES: u8 = 2;
+
+    /// For a caller which owns the retry loop, such as a rotating image URL.
+    pub fn single_attempt() -> Self {
+        Self(Self::MAX_RETRIES)
+    }
+
+    /// Returns the 1-based retry number for backoff, or None when exhausted.
+    pub fn take_retry(&mut self) -> Option<u8> {
+        if self.0 >= Self::MAX_RETRIES {
+            return None;
+        }
+        self.0 += 1;
+        Some(self.0)
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Hash)]
 struct PoolKey {
+    runtime: tokio::runtime::Id,
     partition: u64,
     scheme: String,
     host: String,
@@ -313,7 +338,27 @@ impl Transport {
             proxy,
             tls: Arc::new(tls),
             pool: Arc::new(Mutex::new(ConnectionPool::default())),
+            runtime: std::sync::Weak::new(),
         })
+    }
+
+    /// Reuse the application's existing network workers. A weak link avoids
+    /// keeping a runtime alive through the connection tasks it owns.
+    pub fn with_runtime(mut self, runtime: &Arc<tokio::runtime::Runtime>) -> Self {
+        self.runtime = Arc::downgrade(runtime);
+        self
+    }
+
+    /// Called by synchronous plugin and image workers, outside async tasks.
+    pub fn worker_runtime(&self) -> Result<Arc<tokio::runtime::Runtime>, Error> {
+        if let Some(runtime) = self.runtime.upgrade() {
+            return Ok(runtime);
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(Arc::new)
+            .map_err(|_| Error::Network)
     }
     pub fn public_roots() -> RootCertStore {
         RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
@@ -339,45 +384,40 @@ impl Transport {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Response, Error> {
+        self.execute_with_budget(session, domains, request, max_bytes, timeout, cancel, &mut ReadBudget::default()).await
+    }
+
+    pub async fn execute_with_budget(
+        &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
+        timeout: Duration, cancel: &CancellationToken, retries: &mut ReadBudget,
+    ) -> Result<Response, Error> {
         let scope = if session.purpose() == crate::Purpose::ExternalImage {
             HostScope::PublicResource
         } else {
             HostScope::Declared
         };
-        self.buffered(session, domains, request, max_bytes, timeout, cancel, None, scope).await
+        self.buffered(session, domains, request, max_bytes, timeout, cancel, None, scope, retries).await
     }
     pub async fn execute_plugin(
         &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
         timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>,
     ) -> Result<Response, Error> {
         if session.purpose() != crate::Purpose::Source { return Err(Error::Blocked); }
-        self.buffered(session, domains, request, max_bytes, timeout, cancel, read, HostScope::PluginHttp).await
+        self.buffered(session, domains, request, max_bytes, timeout, cancel, read, HostScope::PluginHttp, &mut ReadBudget::default()).await
     }
     async fn buffered(
         &self, session: &Session, domains: &[String], request: Request, max_bytes: usize,
         timeout: Duration, cancel: &CancellationToken, read: Option<&crate::ReadScope>, scope: HostScope,
+        retries: &mut ReadBudget,
     ) -> Result<Response, Error> {
         let head = request.method == Method::HEAD;
-        let idempotent = matches!(request.method, Method::GET | Method::HEAD);
-        let max_attempts = if idempotent { 3 } else { 1 };
+        let idempotent = matches!(request.method, Method::GET | Method::HEAD) && request.body.is_none();
+        let epoch = session.token()?;
         let overall_deadline = tokio::time::Instant::now() + timeout;
-        let mut last_err = Error::Network;
 
-        for attempt in 0..max_attempts {
-            if cancel.is_cancelled() {
+        loop {
+            if cancel.is_cancelled() || epoch.is_cancelled() {
                 return Err(Error::Cancelled);
-            }
-            if attempt > 0 {
-                let backoff = Duration::from_millis(150 * attempt as u64);
-                let now = tokio::time::Instant::now();
-                if now + backoff + Duration::from_millis(800) >= overall_deadline {
-                    return Err(last_err);
-                }
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    _ = tokio::time::sleep(backoff) => {}
-                }
             }
             let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -385,10 +425,17 @@ impl Transport {
             }
             let step = async {
                 let mut response = self
-                    .open_scoped(session, domains, request.clone(), remaining, cancel, scope, read)
+                    .open_scoped(session, domains, request.clone(), remaining, cancel, scope, read, &epoch, None)
                     .await?;
+                // A broken error body must not turn a cooldown or explicit
+                // challenge back into a retryable connection failure.
+                let guard = crate::retry_guard(response.status.as_u16(), &response.headers);
+                let body_error = |error| match error {
+                    Error::Connection | Error::Network | Error::Timeout => guard.err().unwrap_or(error),
+                    _ => error,
+                };
                 let mut data = Vec::new();
-                while let Some(chunk) = response.next_chunk().await? {
+                while let Some(chunk) = response.next_chunk().await.map_err(body_error)? {
                     if chunk.len() > max_bytes - data.len() {
                         return Err(Error::Limit);
                     }
@@ -398,9 +445,9 @@ impl Transport {
                     if let Some(encoding) = response.headers.get(header::CONTENT_ENCODING) {
                         data = decode(
                             data,
-                            encoding.to_str().map_err(|_| Error::Network)?,
+                            encoding.to_str().map_err(|_| body_error(Error::Network))?,
                             max_bytes,
-                        )?;
+                        ).map_err(body_error)?;
                     }
                 }
                 Ok(Response {
@@ -410,28 +457,27 @@ impl Transport {
                     url: response.url,
                 })
             };
-            match step.await {
-                Ok(resp) => {
-                    if idempotent
-                        && attempt + 1 < max_attempts
-                        && matches!(resp.status.as_u16(), 408 | 500 | 502 | 503 | 504)
-                        && tokio::time::Instant::now() + Duration::from_millis(950) < overall_deadline
-                    {
-                        last_err = Error::Network;
-                        continue;
-                    }
-                    return Ok(resp);
-                }
-                Err(err @ (Error::Network | Error::Connection | Error::Timeout))
-                    if idempotent && attempt + 1 < max_attempts =>
-                {
-                    last_err = err;
-                    continue;
-                }
-                Err(err) => return Err(err),
+            let result = step.await;
+            let transient = match &result {
+                Ok(resp) => matches!(resp.status.as_u16(), 408 | 500 | 502 | 503 | 504)
+                    && crate::retry_guard(resp.status.as_u16(), &resp.headers).is_ok(),
+                Err(err) => matches!(err, Error::Network | Error::Connection | Error::Timeout),
+            };
+            let backoff = Duration::from_millis(150 * (u64::from(retries.0) + 1));
+            if !idempotent || !transient
+                || tokio::time::Instant::now() + backoff + Duration::from_millis(800) >= overall_deadline
+                || retries.take_retry().is_none()
+            {
+                return result;
+            }
+            drop(result);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = epoch.cancelled() => return Err(Error::Cancelled),
+                _ = tokio::time::sleep(backoff) => {}
             }
         }
-        Err(last_err)
     }
     pub async fn open(
         &self,
@@ -441,10 +487,24 @@ impl Transport {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<WireResponse, Error> {
-        self.open_scoped(session, domains, request, timeout, cancel, HostScope::Declared, None)
+        self.open_scoped(session, domains, request, timeout, cancel, HostScope::Declared, None, &session.token()?, None)
             .await
     }
     pub async fn open_media(
+        &self,
+        session: &Session,
+        domains: &[String],
+        request: Request,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        session_scope: bool,
+    ) -> Result<WireResponse, Error> {
+        self.open_media_checked(session, domains, request, timeout, cancel, session_scope, None).await
+    }
+
+    /// The extra check may deny a media hop, including a redirect. It runs
+    /// after the usual authorization checks and never grants access.
+    pub async fn open_media_checked(
         &self,
         session: &Session,
         domains: &[String],
@@ -452,6 +512,7 @@ impl Transport {
         timeout: Duration,
         cancel: &CancellationToken,
         session_scope: bool,
+        check: Option<MediaCheck<'_>>,
     ) -> Result<WireResponse, Error> {
         if session.purpose() != crate::Purpose::Media {
             return Err(Error::Blocked);
@@ -462,7 +523,7 @@ impl Transport {
             .entry(header::USER_AGENT)
             .or_insert(header::HeaderValue::from_static("HentaiPark"));
         let scope = if session_scope { HostScope::PublicResource } else { HostScope::Declared };
-        self.open_scoped(session, domains, request, timeout, cancel, scope, None)
+        self.open_scoped(session, domains, request, timeout, cancel, scope, None, &session.token()?, check)
             .await
     }
     async fn open_scoped(
@@ -474,12 +535,13 @@ impl Transport {
         cancel: &CancellationToken,
         scope: HostScope,
         read: Option<&crate::ReadScope>,
+        epoch: &CancellationToken,
+        check: Option<MediaCheck<'_>>,
     ) -> Result<WireResponse, Error> {
-        let epoch = session.token()?;
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::select! {biased;
             _=cancel.cancelled()=>Err(Error::Cancelled),_=epoch.cancelled()=>Err(Error::Cancelled),
-            result=tokio::time::timeout_at(deadline,self.transfer(session,domains,request,&epoch,cancel,deadline,scope,read))=>result.map_err(|_|Error::Timeout)?,
+            result=tokio::time::timeout_at(deadline,self.transfer(session,domains,request,epoch,cancel,deadline,scope,read,check))=>result.map_err(|_|Error::Timeout)?,
         }
     }
     async fn transfer(
@@ -492,6 +554,7 @@ impl Transport {
         deadline: tokio::time::Instant,
         scope: HostScope,
         read: Option<&crate::ReadScope>,
+        check: Option<MediaCheck<'_>>,
     ) -> Result<WireResponse, Error> {
         let original = request.url.origin();
         let mut original_chain = true;
@@ -563,6 +626,9 @@ impl Transport {
             } else if scope == HostScope::Declared && !declared {
                 return Err(Error::Blocked);
             }
+            if let Some(check) = check {
+                check(url)?;
+            }
             let pinned = if url.origin() == original {
                 request.connect_address
             } else {
@@ -619,6 +685,9 @@ impl Transport {
             let host_str = url.host_str().ok_or(Error::Blocked)?.to_owned();
             let port = url.port_or_known_default().ok_or(Error::Blocked)?;
             let pool_key = PoolKey {
+                // A parked current-thread runtime cannot drive another
+                // runtime's borrowed HTTP/1 or HTTP/2 connection.
+                runtime: tokio::runtime::Handle::current().id(),
                 partition: session.id,
                 scheme: url.scheme().to_owned(),
                 host: host_str,
@@ -711,6 +780,8 @@ impl Transport {
                             }
                         }
                     };
+                    // Reconnect immediately only if Hyper returns the unsent
+                    // request. Ambiguous failures use the outer read budget.
                     match sender_choice {
                         PooledSender::H2 {
                             mut sender,
@@ -719,15 +790,15 @@ impl Transport {
                         } => {
                             let req = build_req(true)?;
                             let sent = match sender.ready().await {
-                                Ok(()) => sender.send_request(req).await,
-                                Err(e) => Err(e),
+                                Ok(()) => sender.try_send_request(req).await.map_err(|e| e.message().is_some()),
+                                Err(_) => Err(true),
                             };
                             match sent {
                                 Ok(resp) => {
                                     outcome = Some((resp, task, None));
                                     break;
                                 }
-                                Err(_) if reused => {
+                                Err(true) if reused => {
                                     if let Ok(mut guard) = self.pool.lock() {
                                         guard.evict_h2(&pool_key);
                                     }
@@ -748,8 +819,8 @@ impl Transport {
                         } => {
                             let req = build_req(false)?;
                             let sent = match sender.ready().await {
-                                Ok(()) => sender.send_request(req).await,
-                                Err(e) => Err(e),
+                                Ok(()) => sender.try_send_request(req).await.map_err(|e| e.message().is_some()),
+                                Err(_) => Err(true),
                             };
                             match sent {
                                 Ok(resp) => {
@@ -776,7 +847,7 @@ impl Transport {
                                     ));
                                     break;
                                 }
-                                Err(_) if reused => continue,
+                                Err(true) if reused => continue,
                                 Err(_) => return Err(Error::Network),
                             }
                         }
@@ -878,6 +949,7 @@ mod tests {
         })));
         let epoch1 = CancellationToken::new();
         let key1 = PoolKey {
+            runtime: tokio::runtime::Handle::current().id(),
             partition: 1,
             scheme: "https".to_owned(),
             host: "example.com".to_owned(),
