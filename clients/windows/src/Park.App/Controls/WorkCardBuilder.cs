@@ -28,16 +28,28 @@ public sealed record WorkNavigationCallbacks(
 public static class WorkCardBuilder
 {
     public static FrameworkElement CreateCard(WorkItem item, WorkNavigationCallbacks callbacks, double width = 186,
-        bool showSource = true, string? shelfStatus = null, Action<Button, TextBlock>? bindTitle = null)
+        bool showSource = true, string? shelfStatus = null, Action<Button, TextBlock>? bindTitle = null, bool shelf = false)
     {
         var c = ParkTheme.Current;
         var srcManifest = AppHost.Instance.Sources.GetSource(item.Source)?.Manifest;
-        var isLive = srcManifest?.Category == "live";
+        var category = srcManifest?.Category ?? item.Category;
+        var isLive = category == "live";
+        var aspect = isLive ? 16d / 9 : 1d / 1.36;
+        if (shelf)
+        {
+            // 水平书架可混排横屏、竖屏和专辑；网格保持统一行高。
+            if (item.CoverAspect is double declared && declared > 0 && double.IsFinite(declared))
+                aspect = Math.Clamp(declared, 0.65, 2.2);
+            else if (item.MediaKind == "voice") aspect = 1;
+            else if (item.MediaKind is "video" or "article" && category is not ("shortvideo" or "aiDrama"))
+                aspect = 16d / 9;
+            width = aspect >= 1.2 ? 220 : 152;
+        }
 
         var coverHost = new Grid
         {
             Width = width,
-            Height = isLive ? Math.Round(width * 0.58) : Math.Round(width * 1.36),
+            Height = Math.Round(width / aspect),
             Background = c.ContainerHigh,
             CornerRadius = new CornerRadius(10),
             BorderBrush = c.OutlineVariant,
@@ -46,7 +58,7 @@ public static class WorkCardBuilder
         if (double.IsNaN(width))
             coverHost.SizeChanged += (_, args) =>
             {
-                var height = Math.Round(args.NewSize.Width * (isLive ? 0.58 : 1.36));
+                var height = Math.Round(args.NewSize.Width / aspect);
                 if (height > 0 && coverHost.Height != height) coverHost.Height = height;
             };
 
@@ -70,7 +82,7 @@ public static class WorkCardBuilder
 
         if (!string.IsNullOrEmpty(item.Cover))
         {
-            BindCover(srcManifest,item.Cover,img,placeholderIcon,item.CoverBlurred);
+            BindCover(srcManifest, item.Cover, img, placeholderIcon, item.CoverBlurred, coverHost);
         }
 
         // Single badge layer on cover per ANDROID.md / WINDOWS.md (omitted on live cards)
@@ -96,7 +108,7 @@ public static class WorkCardBuilder
             });
         }
 
-        var rootStack = new StackPanel { Width = width, Spacing = 6 };
+        var rootStack = new StackPanel { Width = width, Spacing = 8 };
         rootStack.Children.Add(coverHost);
 
         // Live cards only show cover per DESIGN.md
@@ -107,7 +119,7 @@ public static class WorkCardBuilder
             {
                 Text = item.Title,
                 FontFamily = ParkTheme.SansFont,
-                FontSize = 13,
+                FontSize = 14,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = c.OnSurface,
                 MaxLines = 2,
@@ -129,7 +141,7 @@ public static class WorkCardBuilder
                 {
                     Text = string.Join(" · ", metaParts),
                     FontFamily = ParkTheme.SansFont,
-                    FontSize = 11.5,
+                    FontSize = 12,
                     Foreground = c.OnSurfaceVariant,
                     TextWrapping = TextWrapping.Wrap,
                 });
@@ -182,7 +194,7 @@ public static class WorkCardBuilder
             thumbBox.Children.Add(icon);
             thumbBox.Children.Add(img);
             if (!string.IsNullOrEmpty(item.Cover))
-                BindCover(srcManifest,item.Cover,img,icon,item.CoverBlurred);
+                BindCover(srcManifest, item.Cover, img, icon, item.CoverBlurred, thumbBox);
 
             Grid.SetColumn(thumbBox, 0);
             grid.Children.Add(thumbBox);
@@ -294,8 +306,10 @@ public static class WorkCardBuilder
         }
     }
 
-    internal static void BindCover(SourceManifest? source,string url,Image target,UIElement? placeholder=null,bool forced=false) =>
-        PrivatePreview.Bind(target,(_,ct)=>AppHost.Instance.Images.FetchImageBytesAsync(source,url,ct:ct),forced,placeholder);
+    internal static void BindCover(SourceManifest? source, string url, Image target, UIElement? placeholder = null,
+        bool forced = false, FrameworkElement? viewport = null) =>
+        PrivatePreview.Bind(target, (_, ct) => AppHost.Instance.Images.FetchImageBytesAsync(source, url, ct: ct),
+            forced, placeholder, viewport: viewport);
 
     private static MenuFlyout BuildContextMenu(Button anchor, WorkItem item, WorkNavigationCallbacks callbacks)
     {

@@ -13,28 +13,24 @@ internal sealed class ComicStrip : ListView
 {
     private readonly IReadOnlyList<ChapterPage> pages;
     private readonly Action<int> pageChanged;
-    private readonly Func<ChapterPage,Image,TextBlock,Task> show;
-    private readonly Func<ChapterPage, MenuFlyout> pageMenu;
+    private readonly Func<ComicPageView> createPage;
     private ScrollViewer? scroller;
     private int requested;
     private bool reachedRequested;
     private double lastExtent = -1;
     private bool repositionQueued;
 
-    internal ComicStrip(IReadOnlyList<ChapterPage> pages,int page,Func<ChapterPage,Image,TextBlock,Task> show,Action<int> pageChanged,Func<ChapterPage,MenuFlyout> pageMenu)
+    internal ComicStrip(IReadOnlyList<ChapterPage> pages, int page, Func<ComicPageView> createPage, Action<int> pageChanged)
     {
         this.pages=pages;
-        this.show=show;
+        this.createPage = createPage;
         this.pageChanged=pageChanged;
-        this.pageMenu=pageMenu;
         requested=page;
         SelectionMode=ListViewSelectionMode.None;
         HorizontalContentAlignment=HorizontalAlignment.Stretch;
         ItemTemplate=(DataTemplate)XamlReader.Load("""
             <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
-                <Grid MinHeight="320" MaxWidth="980"><Image Stretch="Uniform" HorizontalAlignment="Stretch" />
-                    <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" />
-                </Grid>
+                <Grid MinHeight="320" MaxWidth="980" />
             </DataTemplate>
             """);
         ContainerContentChanging+=BindPage;
@@ -80,30 +76,15 @@ internal sealed class ComicStrip : ListView
             if(!args.InRecycleQueue && args.Phase==0)args.RegisterUpdateCallback(BindPage);
             return;
         }
-        var img=(Image)panel.Children[0];
-        panel.Margin = new Thickness(0, 0, 0, AppSettings.Instance.ReaderGap);
-        var error=(TextBlock)panel.Children[1];
-        error.Text=string.Empty;
-        img.Source=null;
-        img.Tag=args.InRecycleQueue ? null : args.Item;
-        panel.ContextFlyout?.Hide();
-        panel.ContextFlyout=null;
-        if(args.InRecycleQueue || args.Item is not ChapterPage page)return;
-        panel.ContextFlyout=pageMenu(page);
-        // 解码请求拥有独立的 Image。复用容器后，晚到的页面不能替换新图片。
-        _=LoadPage(page,img,error);
-        args.Handled=true;
-    }
-
-    private async Task LoadPage(ChapterPage page,Image target,TextBlock error)
-    {
-        var buffer=new Image();
-        var message=new TextBlock();
-        await show(page,buffer,message);
-        if(ReferenceEquals(target.Tag,page)) {
-            target.Source=buffer.Source;
-            error.Text=message.Text;
+        if (panel.Children.Count == 0)
+        {
+            if (args.InRecycleQueue) return;
+            panel.Children.Add(createPage());
         }
+        var view = (ComicPageView)panel.Children[0];
+        panel.Margin = new Thickness(0, 0, 0, AppSettings.Instance.ReaderGap);
+        view.Bind(args.InRecycleQueue ? null : args.Item as ChapterPage);
+        args.Handled = true;
     }
 
     internal void MoveTo(int page)

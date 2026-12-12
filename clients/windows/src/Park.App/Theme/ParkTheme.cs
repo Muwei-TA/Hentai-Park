@@ -248,6 +248,10 @@ public static class ParkTheme
         return 0.2126 * Channel(c.R) + 0.7152 * Channel(c.G) + 0.0722 * Channel(c.B);
     }
 
+    internal static SolidColorBrush ForegroundOn(Color background) =>
+        Brush(ContrastRatio(background, Microsoft.UI.Colors.White) >= ContrastRatio(background, Microsoft.UI.Colors.Black)
+            ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black);
+
     private static double ContrastRatio(Color a, Color b)
     {
         var la = RelativeLuminance(a);

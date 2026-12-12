@@ -15,7 +15,7 @@ namespace Park.App.Controls;
 internal static class PrivatePreview
 {
     public static Action<bool> Bind(Image target,Func<bool,CancellationToken,Task<byte[]>> fetch,bool forced=false,
-        UIElement? placeholder=null,BitmapBounds? crop=null,Action<bool>? failed=null)
+        UIElement? placeholder=null,BitmapBounds? crop=null,Action<bool>? failed=null, FrameworkElement? viewport=null)
     {
         var settings=AppSettings.Instance;bool subscribed=false;
         void Clear(){target.Source=null;if(placeholder!=null)placeholder.Visibility=Visibility.Visible;}
@@ -28,11 +28,37 @@ internal static class PrivatePreview
             void Run(){if(subscribed)_=loader.LoadAsync(false);}
             if(target.DispatcherQueue.HasThreadAccess)Run();else target.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High,Run);
         }
-        void Start(){if(subscribed)return;subscribed=true;settings.CoverPrivacyChanged+=Privacy;_=loader.LoadAsync(false);}
-        target.Loaded+=(_,_)=>Start();
-        target.Unloaded+=(_,_)=>{settings.CoverPrivacyChanged-=Privacy;subscribed=false;loader.Unload();};
-        if(target.IsLoaded)Start();else Clear();
-        return refresh=>{if(target.IsLoaded)_=loader.LoadAsync(refresh);};
+        // 作品卡常在水平滚动条中一次装载整排。用有尺寸的封面容器判断可见性，
+        // 首次进入可视区才开请求，随后继续复用，避免边缘来回滚动重复解码。
+        bool visible = viewport is null;
+        void Start()
+        {
+            if (subscribed || !visible || !target.IsLoaded) return;
+            subscribed = true;
+            settings.CoverPrivacyChanged += Privacy;
+            _ = loader.LoadAsync(false);
+        }
+        if (viewport is not null)
+        {
+            viewport.EffectiveViewportChanged += (_, args) =>
+            {
+                var rect = args.EffectiveViewport;
+                visible = rect.Width > 0 && rect.Height > 0 && rect.Right > 0 && rect.Bottom > 0 &&
+                    rect.Left < viewport.ActualWidth && rect.Top < viewport.ActualHeight;
+                Start();
+            };
+        }
+        target.Loaded += (_, _) => Start();
+        target.Unloaded += (_, _) =>
+        {
+            if (subscribed) settings.CoverPrivacyChanged -= Privacy;
+            subscribed = false;
+            visible = viewport is null;
+            loader.Unload();
+        };
+        Clear();
+        Start();
+        return refresh => { if (subscribed && target.IsLoaded) _ = loader.LoadAsync(refresh); };
     }
 
     internal static async Task<ImageSource> Decode(byte[] bytes,bool blur,BitmapBounds? crop,CancellationToken ct){

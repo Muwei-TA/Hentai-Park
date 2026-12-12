@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Park.App.Controls;
 using Park.App.Interop;
 using Park.App.Services;
@@ -262,8 +263,8 @@ public sealed class MainWindow : Window
         };
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 32 });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7, GridUnitType.Star), MaxWidth = 540 });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         _backButton = new Button
@@ -284,24 +285,17 @@ public sealed class MainWindow : Window
         bar.Children.Add(_backButton);
 
         var brandRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        brandRow.Children.Add(new Border
+        var appIcon = new Image
         {
-            Width = 22,
-            Height = 22,
-            CornerRadius = new CornerRadius(6),
-            Background = c.Primary,
-            Child = new TextBlock
+            Width = 26, Height = 26,
+            Source = new BitmapImage
             {
-                Text = "P",
-                FontFamily = ParkTheme.SerifFont,
-                FontSize = 13,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = c.OnPrimary,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
+                DecodePixelWidth = 52,
+                UriSource = new Uri(Path.Combine(AppContext.BaseDirectory, "Branding", "app_icon.png")),
             },
-        });
-        brandRow.Children.Add(new TextBlock
+        };
+        brandRow.Children.Add(appIcon);
+        var brandName = new TextBlock
         {
             Text = "HentaiPark",
             FontFamily = ParkTheme.SerifFont,
@@ -309,7 +303,10 @@ public sealed class MainWindow : Window
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = c.OnSurface,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        brandRow.Children.Add(brandName);
+        ToolTipService.SetToolTip(brandRow, brandName.Text);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(brandRow, brandName.Text);
         Grid.SetColumn(brandRow, 1);
         bar.Children.Add(brandRow);
 
@@ -317,11 +314,13 @@ public sealed class MainWindow : Window
         Grid.SetColumn(_titleBarDragRegion, 2);
         bar.Children.Add(_titleBarDragRegion);
 
-        var centerTools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var centerTools = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        centerTools.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        centerTools.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         _globalSearchBox = new AutoSuggestBox
         {
-            Width = 400,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
             PlaceholderText = L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)"),
             QueryIcon = new SymbolIcon(Symbol.Find),
             VerticalAlignment = VerticalAlignment.Center,
@@ -368,7 +367,15 @@ public sealed class MainWindow : Window
             },
         };
         _incognitoPill.PointerPressed += (_, _) => AppSettings.Instance.Incognito = false;
+        Grid.SetColumn(_incognitoPill, 1);
         centerTools.Children.Add(_incognitoPill);
+        var incognitoLabel = ((StackPanel)_incognitoPill.Child).Children.OfType<TextBlock>().Single();
+        ToolTipService.SetToolTip(_incognitoPill, incognitoLabel.Text);
+        bar.SizeChanged += (_, args) =>
+        {
+            brandName.Visibility = args.NewSize.Width < 800 ? Visibility.Collapsed : Visibility.Visible;
+            incognitoLabel.Visibility = args.NewSize.Width < 680 ? Visibility.Collapsed : Visibility.Visible;
+        };
 
         Grid.SetColumn(centerTools, 3);
         bar.Children.Add(centerTools);
@@ -950,6 +957,7 @@ public sealed class MainWindow : Window
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_backButton,L.Tr("返回"));
             _globalSearchBox.PlaceholderText = L.Tr("全局搜索、粘贴链接或输入番号 (Ctrl+K)");
             ((StackPanel)_incognitoPill.Child).Children.OfType<TextBlock>().Single().Text = L.Tr("无痕浏览");
+            ToolTipService.SetToolTip(_incognitoPill, L.Tr("无痕浏览"));
 
             if (_standaloneWork is null)
             {

@@ -59,7 +59,7 @@ internal static class AlbumViews
         var columns = new ComboBox { Header = L.Tr("相册列数"), ItemsSource = Enumerable.Range(1,6).ToArray(), SelectedItem = settings.AlbumColumns };
         var collapse = new CheckBox { Content = L.Tr("收起同一作品的媒体"), IsChecked = settings.AlbumCollapsed };
         filters.Children.Add(columns); filters.Children.Add(collapse);
-        var filterScroll = new ScrollViewer { Content = filters, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        var filterScroll = new ShelfRail(filters);
         Grid.SetRow(filterScroll, 1); root.Children.Add(filterScroll);
 
         var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
@@ -167,34 +167,43 @@ internal static class AlbumViews
 
     private static FrameworkElement PreviewTile(SourceManifest manifest, JsonObject media, bool locked, bool forced, string title, Action open)
     {
-        var image = new Image { Height = 170, Stretch = Stretch.UniformToFill };
+        var colors = ParkTheme.Current;
+        var image = new Image { Stretch = Stretch.Uniform };
+        var kind = media["type"]?.ToString() == "video" ? L.Tr("视频") : L.Tr("图片");
+        var note = new TextBlock
+        {
+            Text = kind, Foreground = colors.OnSurfaceVariant,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        };
+        var frame = new Grid { Height = 170, CornerRadius = new CornerRadius(10), Children = { note, image } };
         var url = media["preview"]?.ToString();
         var preview = media["previewResource"] as JsonObject;
         if (string.IsNullOrWhiteSpace(url) && preview is null && !locked && media["previewOnly"]?.GetValue<bool>() != true && media["type"]?.ToString() == "image")
             url = media["url"]?.ToString();
 
-        var button = new Button { Content = image, Padding = new Thickness(2), HorizontalAlignment = HorizontalAlignment.Stretch };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, title);
+        var button = new Button
+        {
+            Content = frame, Padding = new Thickness(2), HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Background = colors.Card, BorderBrush = colors.OutlineVariant, CornerRadius = new CornerRadius(12),
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, $"{kind} · {title}");
+        ToolTipService.SetToolTip(button, title);
         button.Click += (_, _) => open();
-        if (!string.IsNullOrWhiteSpace(url))
-        {
-            WorkCardBuilder.BindCover(manifest,url,image,forced:forced);
-            return button;
-        }
-        if (preview is null)
-        {
-            button.Content = L.Tr(media["type"]?.ToString() == "video" ? "视频" : "图片");
-            return button;
-        }
+        if (string.IsNullOrWhiteSpace(url) && preview is null) return button;
 
         var tile = new StackPanel { Spacing = 4 };
-        var retry = ParkKit.TonalButton(L.Tr("重试"));
+        var retry = ParkKit.TonalButton(L.Tr("重试"), "\uE72C");
         retry.Visibility = Visibility.Collapsed;
+        retry.HorizontalAlignment = HorizontalAlignment.Center;
         tile.Children.Add(button);
         tile.Children.Add(retry);
-        var load=PrivatePreview.Bind(image,(refresh,ct)=>AppHost.Instance.Sources.FetchAlbumPreviewAsync(manifest.Key,preview,AppHost.Instance.Images,ct,refresh),forced,
-            failed:value=>retry.Visibility=value?Visibility.Visible:Visibility.Collapsed);
-        retry.Click+=(_,_)=>load(true);
+        Task<byte[]> Fetch(bool refresh, CancellationToken token) => !string.IsNullOrWhiteSpace(url)
+            ? AppHost.Instance.Images.FetchImageBytesAsync(manifest, url, ct: token)
+            : AppHost.Instance.Sources.FetchAlbumPreviewAsync(manifest.Key, preview!, AppHost.Instance.Images, token, refresh);
+        var load = PrivatePreview.Bind(image, Fetch, forced, note,
+            failed: value => retry.Visibility = value ? Visibility.Visible : Visibility.Collapsed, viewport: button);
+        retry.Click += (_, _) => load(true);
         return tile;
     }
 
