@@ -209,7 +209,8 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
 ### 네트워크
 
-- `network.mode: 'auto'` (기본): 먼저 네이티브 HTTP를 사용합니다. 본문이 없는 동일 출처 HTTPS GET / HEAD가 Cloudflare 챌린지, HTTP 403·429 또는 복구 가능한 연결 오류를 받으면 브라우저로 한 번 재시도합니다. DNS, TLS, 시간 초과, 응답 스트림 및 일반 5xx 오류에서는 추가 지연을 피하기 위해 브라우저를 열지 않습니다. 대상은 소스가 선언한 도메인 안에 있어야 하며 동일 출처와 리디렉션 제한을 유지합니다.
+- `network.mode: 'auto'` (기본값)는 네이티브 HTTP를 먼저 사용합니다. 선언한 도메인에서 동일 출처 HTTPS 읽기 요청에 일반 403이나 복구 가능한 연결 오류가 발생하면 브라우저에서 한 번 재시도할 수 있습니다. 본문 없는 GET / HEAD와 `readOnly: true`로 표시한 텍스트 POST가 대상입니다. 동일 출처와 리디렉션 제한은 유지됩니다. DNS, TLS, 시간 초과, 응답 스트림 오류 및 일반 5xx에는 브라우저를 열지 않습니다.
+- HTTP 429, `Retry-After`가 있는 오류 응답 또는 `cf-mitigated: challenge` 같은 명시적인 인증 요청을 받으면 브라우저 및 도메인 자동 전환을 중지합니다. 허용된 읽기 요청에서 사이트 인증 페이지가 감지되면 `CONFIRM_REQUIRED`를 반환합니다. 사용자는 계속 수동으로 인증할 수 있습니다.
 - `network.mode: 'native'`: 영구 Cookie와 설정된 프록시로 네이티브 HTTP를 사용합니다. Cloudflare 감지 시 `CLOUDFLARE`를 반환하고 앱에서 재시도할 수 있습니다. 오류에 사이트 내 인증 URL이 있으면 확인 동작으로 페이지를 열 수 있습니다.
 
   문서는 선언된 도메인 내에서 동일한 스킴과 포트로 이동합니다. 미지정 요청 `origin`은 대상 사이트 URL에서 결정하며 응답은 최종 `url`을 유지합니다.
@@ -297,6 +298,8 @@ account: {
 기사 소스는 `type: 'article', category: 'feed'`를 선언하고 목록 항목에 `mediaKind: 'article'`을 지정합니다. `detail(id)`의 비어 있지 않은 `blocks`는 원래 순서대로 `{type: 'text', text}`, `{type: 'image', url}`, `{type: 'video', id}`를 반환합니다. 이미지는 공개 HTTPS여야 하며 안정적인 영상 ID로 재생 시 `videos(id, videoId)`를 호출합니다. `tagLinks`의 `{name, url}`은 선언된 도메인에 속해야 하며 `searchLink`로 처리합니다. 본문과 임시 미디어 주소는 일반 상세 캐시에 저장하지 않고 즐겨찾기와 기록에는 요약만 저장합니다.
 
 `Park.createDomainResolver({initialOrigin, accept, discover, verify})`는 신뢰할 수 있는 게시 페이지의 후보를 `accept`와 `verify`로 확인하고 성공한 출처를 소스 전용 store에 저장합니다. `resolver.request(this, path, options)`는 `{response, origin}`을 반환하고 403, 502/503/504, 시간 초과 또는 분류된 연결/DNS 오류에서 전환합니다. GET, HEAD와 `readOnly`, `allowDomainRetry`가 모두 지정된 공개 검색 POST만 재전송합니다. 허용되지 않은 헤더, 인증서 오류, 취소와 다른 쓰기 작업은 전환하지 않습니다. 리디렉션은 동일 출처로 제한되며 브라우저와 미디어 권한은 확장되지 않습니다.
+
+후보 홈페이지를 확인할 때도 429, `Retry-After`가 있는 오류 응답 또는 명시적인 인증 요청을 받으면 자동 전환을 중지합니다.
 
 ## 음성 폴더와 자막
 
@@ -400,7 +403,7 @@ WorkItem의 모든 필드에 더해:
 
 - `fallbacks`: 예비 미러. 주 주소가 실패하면 순서대로 시도합니다.
 - `transform: { type: 'unscramble-strips', segments: N }`: 이미지가 N개 띠로 잘려 거꾸로 저장된 경우 GPU에서 복원합니다. 오프라인 파일은 원본 이미지를 저장하고 표시할 때 복원합니다.
-- `resolveImage`는 `{ url, headers?, width?, height?, cacheKey? }`를 반환합니다. 실패하면 앱이 `retry`를 늘려 다시 호출하므로 플러그인은 서버를 바꿀 수 있습니다.
+- `resolveImage`는 `{ url, headers?, width?, height?, cacheKey? }`를 반환합니다. 실패하면 네이티브 리더가 `retry`를 늘려 다시 호출할 수 있으므로 플러그인이 서버를 바꿀 수 있습니다. 이미지 읽기와 URL 갱신을 합쳐 최대 두 번 더 시도합니다. 요청 제한, 인증 요청 또는 취소 시 재시도를 중지합니다.
 - `thumbnails(id, page)`는 `{ thumbnails: [...], hasNext }`를 반환합니다.
 
 ### 동영상: `videos`

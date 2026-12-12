@@ -220,7 +220,8 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
 ### ネットワーク
 
-- `network.mode: 'auto'`（既定）：まずネイティブ HTTP を使います。本文のない同一オリジン HTTPS GET / HEAD が Cloudflare チャレンジ、HTTP 403・429、または回復可能な接続エラーを受けた場合は、ブラウザで 1 回再試行します。DNS、TLS、タイムアウト、レスポンスストリーム、通常の 5xx は追加の遅延を避けるためブラウザを起動しません。対象はサイトの宣言済みドメイン内に限られ、同一オリジンとリダイレクトの制限は維持されます。
+- `network.mode: 'auto'`（既定）はネイティブ HTTP を優先します。宣言したドメイン内の同一オリジン HTTPS 読み取り（本文なしの GET / HEAD または `readOnly: true` を付けたテキスト POST）で、通常の 403 または回復可能な接続エラーが発生すると、ブラウザで 1 回再試行できます。同一オリジンとリダイレクトの制限は維持されます。DNS、TLS、タイムアウト、応答ストリームのエラー、通常の 5xx ではブラウザを開きません。
+- HTTP 429、`Retry-After` 付きのエラー応答、`cf-mitigated: challenge` などの明示的な認証要求では、ブラウザへの自動切り替えとドメイン変更を停止します。許可された読み取りでサイト内の認証ページを検出すると `CONFIRM_REQUIRED` を返します。引き続き手動で認証できます。
 - `network.mode: 'native'`: 永続 Cookie と設定済みプロキシでネイティブ HTTP を使用します。Cloudflare を検出した場合は `CLOUDFLARE` を返し、アプリ内で再試行できます。エラーにサイト内の認証 URL がある場合は、確認操作からページを開けます。
 
   文書は宣言済みドメイン内で同じスキームとポートを使って移動できます。未指定のリクエスト `origin` は対象サイト URL から決まります。応答には最終 `url` が残ります。
@@ -308,6 +309,8 @@ account: {
 記事ソースは `type: 'article', category: 'feed'` を宣言し、一覧に `mediaKind: 'article'` を設定します。`detail(id)` の空でない `blocks` は、元の順序で `{type: 'text', text}`、`{type: 'image', url}`、`{type: 'video', id}` を返します。画像は公開 HTTPS、動画 ID は安定した識別子とし、再生時に `videos(id, videoId)` で URL を取得します。`tagLinks` の `{name, url}` は宣言済みドメインに限定し、`searchLink` で処理します。本文と一時メディア URL は通常の詳細キャッシュに保存せず、お気に入りと履歴には概要を保存します。
 
 `Park.createDomainResolver({initialOrigin, accept, discover, verify})` は信頼できる公開ページから候補を取得し、`accept` と `verify` で検証した接続先をソース専用 store に保存します。`resolver.request(this, path, options)` は `{response, origin}` を返し、403、502/503/504、タイムアウト、分類済み接続・DNS エラーで切り替えます。GET、HEAD と `readOnly` および `allowDomainRetry` を明示した公開検索 POST のみ再送します。未許可ヘッダー、証明書エラー、キャンセル、その他の書き込みでは切り替えず、リダイレクトは同一オリジンに限定します。ブラウザとメディアの権限は拡大しません。
+
+候補のホームページの確認中も含め、429、`Retry-After` 付きのエラー応答、明示的な認証要求では自動切り替えを停止します。
 
 ## 音声フォルダーと字幕
 
@@ -411,7 +414,7 @@ WorkItem の全フィールドに加えて：
 
 - `fallbacks`：予備のミラー。主アドレスが失敗すると順に試します。
 - `transform: { type: 'unscramble-strips', segments: N }`：画像が N 本の帯に切られ逆順で保存されている場合に GPU で復元します。オフラインファイルは元画像を保存し、表示時に復元します。
-- `resolveImage` は `{ url, headers?, width?, height?, cacheKey? }` を返します。失敗するとアプリは `retry` を増やして再度呼ぶので、プラグインはサーバーを切り替えられます。
+- `resolveImage` は `{ url, headers?, width?, height?, cacheKey? }` を返します。失敗した場合、ネイティブリーダーが `retry` を増やして再度呼び出し、プラグインがサーバーを切り替えられます。画像の取得と URL の更新を合わせて追加の試行は最大 2 回です。レート制限、認証要求、キャンセル時は再試行を停止します。
 - `thumbnails(id, page)` は `{ thumbnails: [...], hasNext }` を返します。
 
 ### 動画：`videos`

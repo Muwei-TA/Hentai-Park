@@ -220,7 +220,8 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
 ### Network
 
-- `network.mode: 'auto'` (default): try native HTTP first. For same-origin HTTPS GET/HEAD requests without a body, Cloudflare challenges, HTTP 403, 429, or recoverable connection errors trigger one browser retry. DNS, TLS, timeout, response-stream, and ordinary 5xx failures do not open the browser, avoiding extra latency. The target must be within the source's declared domains, and browser fallback keeps the same-origin and redirect restrictions.
+- `network.mode: 'auto'` (default) tries native HTTP first. An ordinary 403 or recoverable connection error can trigger one browser fallback for same-origin HTTPS reads on declared domains. Eligible reads are bodyless GET/HEAD requests and text POSTs marked `readOnly: true`. Same-origin and redirect restrictions still apply. DNS, TLS, timeout, response-stream and ordinary 5xx failures do not open a browser.
+- HTTP 429, error responses with `Retry-After` and explicit verification requests such as `cf-mitigated: challenge` stop automatic browser fallback and domain switching. The runtime returns `CONFIRM_REQUIRED` for recognized verification pages on eligible site reads. Users can still verify manually.
 - `network.mode: 'native'`: Force native HTTP with persistent cookies and the configured proxy. A detected Cloudflare challenge returns `CLOUDFLARE` for in-app retry; when the error includes a site verification URL, the user can choose to open its confirmation page.
 
   Documents may navigate within declared domains with the same scheme and port. Unless explicitly supplied, request `origin` comes from the target site URL. Responses preserve the final `url`.
@@ -308,6 +309,8 @@ On sign-out, the app removes only the localStorage keys declared by the site fro
 Article sources declare `type: 'article', category: 'feed'` and set `mediaKind: 'article'` on list items. `detail(id)` returns normal work fields plus nonempty ordered `blocks`: `{type: 'text', text}`, `{type: 'image', url}`, or `{type: 'video', id}`. Images require public HTTPS; video IDs are stable and `videos(id, videoId)` supplies a fresh address. Optional `tagLinks` contain `{name, url}` within declared source domains and are handled by `searchLink`. Ordinary detail caching excludes article bodies and temporary media addresses; favorites and history retain summaries.
 
 `Park.createDomainResolver({initialOrigin, accept, discover, verify})` discovers candidates from a trusted publication page, restricts their origins with `accept`, checks their homepages with `verify`, and stores the successful origin in the source's private store. `resolver.request(this, path, options)` returns `{response, origin}` and switches on 403, 502/503/504, timeouts or classified connection/DNS failures. Only GET, HEAD and public query POSTs explicitly marked `readOnly` and `allowDomainRetry` are replayed. Non-allowlisted headers, certificate failures, cancellation and other writes do not trigger switching. Redirects stay same-origin; browser and media permissions are not expanded.
+
+Automatic switching stops on 429, errors with `Retry-After` or explicit verification requests, including during candidate homepage checks.
 
 ## Voice directories and subtitles
 
@@ -411,7 +414,7 @@ Return `searchTerm` only for tags verified to support intersection, with native 
 
 - `fallbacks`: mirrors tried in order when the main URL fails.
 - `transform: { type: 'unscramble-strips', segments: N }`: for images cut into N strips stored in reverse, restored on the GPU. Offline files keep the original image and are restored on display.
-- `resolveImage` returns `{ url, headers?, width?, height?, cacheKey? }`. On failure the app calls it again with a higher `retry`, letting the plugin switch servers.
+- `resolveImage` returns `{ url, headers?, width?, height?, cacheKey? }`. After a failure the native reader can increment `retry` and call the plugin again to switch servers. Image reads and URL renewals share at most two more rounds. Rate limits, verification requests and cancellation stop retries.
 - `thumbnails(id, page)` returns `{ thumbnails: [...], hasNext }`.
 
 ### Video: `videos`

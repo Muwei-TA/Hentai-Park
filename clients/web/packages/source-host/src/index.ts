@@ -20,7 +20,7 @@ import {
   type PluginManifest,
 } from '@hentai-park/source-contract';
 import { chatRequest, connectChat, validateChatUrl, type ChatConnection, type ChatEvent } from './chat-network.js';
-import { challengePage, firewallPage, responseChallenge } from './challenge.js';
+import { challengeHeader, challengePage, firewallPage, responseChallenge } from './challenge.js';
 import { unwrapHlsResource } from './hls-envelope.js';
 import { decodeImage } from './image.js';
 import { validatePrivateState, validateSourceSettings, type PrivateStateOptions } from './private-state.js';
@@ -401,7 +401,7 @@ export async function fetchPinnedResource(
   const backoff = 150;
   try {
     const response = await openResource(url, domains, options);
-    if (response.headers.get('cf-mitigated') === 'challenge' ||
+    if (challengeHeader(response.headers.get('cf-mitigated')) ||
         !retryableStatus(response.status, response.headers.get('retry-after'), backoff) ||
         performance.now() + backoff >= deadline) return response;
     await response.body?.cancel().catch(() => {});
@@ -547,7 +547,7 @@ export class NetworkBroker {
       try {
         const res = await this.executeOnce(req);
         if (attempt + 1 < maxAttempts && retryableStatus(res.status, res.headers['retry-after'], attempt === 0 ? 300 : 600)) {
-          if (res.headers['cf-mitigated'] === 'challenge' || nativeChallenge(res, req.responseType)) return res;
+          if (challengeHeader(res.headers['cf-mitigated']) || nativeChallenge(res, req.responseType)) return res;
           continue;
         }
         return res;
@@ -1076,7 +1076,7 @@ export class SourceHost {
             if (code === 'CLOUDFLARE' && hostAllowed(new URL(request.url).hostname, manifest.domains)) {
               this.challengeTargets.set(manifest.key, request.url);
             }
-            // Preserve result.status so Park.createDomainResolver can detect 403 CLOUDFLARE and switch domains!
+            // Preserve the original status for the source runtime and verification UI.
             throw new HostError(code, 'Site verification required', {
               reason: code === 'BLOCKED' ? 'FIREWALL_BLOCKED' : 'SITE_CHALLENGE',
               transport: 'native',

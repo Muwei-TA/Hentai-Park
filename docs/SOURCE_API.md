@@ -257,7 +257,8 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
 ### 网络
 
-- `network.mode: 'auto'`（默认）：先使用原生 HTTP；HTTPS 同源 GET / HEAD 且无请求体的请求遇到 Cloudflare、HTTP 403、429 或可恢复的连接错误时，自动重试一次浏览器请求。DNS、TLS、超时、响应流和普通 5xx 不触发浏览器回退，避免把不可恢复的故障放大为额外等待。目标必须属于源声明的域名，浏览器回退仍受同源和重定向限制。
+- `network.mode: 'auto'`（默认）先使用原生 HTTP。对声明域名内的 HTTPS 同源只读请求（无请求体的 GET / HEAD 或标记 `readOnly: true` 的文本 POST），普通 403 或可恢复的连接错误可触发一次浏览器回退。同源和重定向限制保持不变。DNS、TLS、超时、响应流错误和普通 5xx 不触发浏览器回退。
+- HTTP 429、带 `Retry-After` 的错误响应和明确的站点验证请求（如 `cf-mitigated: challenge`）均停止自动浏览器回退和换域。可识别的站内只读验证页返回 `CONFIRM_REQUIRED`，用户仍可手动确认。
 - `network.mode: 'native'`: 强制使用原生 HTTP、持久化 Cookie 和用户代理。检测到 Cloudflare 时返回 `CLOUDFLARE`，应用内提供重试；错误带有站内验证地址时，可通过“去确认”打开页面。
 
   文档可在声明范围内进行同协议、同端口导航。未显式传入请求 `origin` 时，共享运行时使用目标站点 URL 的 origin。响应 `url` 保留最终地址。
@@ -347,6 +348,8 @@ account: {
 吃瓜插件声明 `type: 'article', category: 'feed'`，列表作品填写 `mediaKind: 'article'`。`detail(id)` 返回普通作品字段与非空 `blocks`，依原站顺序使用 `{type: 'text', text}`、`{type: 'image', url}` 或 `{type: 'video', id, preview?}`；图片必须是公网 HTTPS，视频 ID 为稳定标识，播放时通过 `videos(id, videoId)` 取得当次地址。`preview` 仅使用原站明确提供的播放器封面，缺失时留空并显示视频占位，不拿正文邻近图片或帖子封面冒充视频封面，不虚构媒体地址。图片和视频保留正文顺序，共用帖内横向媒体浏览；视频切出当前页后释放播放器。需要标签直达时，`tagLinks` 使用 `{name, url}`，URL 必须属于已声明源域且由 `searchLink(url, {page})` 处理。正文和临时媒体地址不进入普通详情缓存，收藏与历史只保存作品摘要。
 
 `Park.createDomainResolver({initialOrigin, accept, discover, verify})` 为源提供按需分流。`discover(http)` 只能读取可信发布页并返回候选来源，`accept(origin)` 限定站点所属地址，`verify(body)` 核对候选首页；成功来源保存在该源的私有 store。`resolver.request(this, path, options)` 返回 `{response, origin}`；仅在 403、502/503/504、超时或可分类连接/DNS 故障时尝试新来源。只有 GET、HEAD 和同时声明 `readOnly: true, allowDomainRetry: true` 的公开查询 POST 可重放；含非白名单请求头的请求、证书错误、取消与其他写操作不切换。跳转必须保持同源，浏览器和媒体权限不会因新地址自动扩大。插件必须限制发布页和候选地址，禁止把页面中广告链接当作站点来源。
+
+收到 429、带 `Retry-After` 的错误响应或明确的验证请求时停止自动切换，包括检查候选首页时。
 
 ## 音声目录与字幕
 
@@ -466,7 +469,7 @@ WorkItem 的全部字段，再加：
 
 - `fallbacks`：备用镜像，主地址失败时依次尝试。
 - `transform: { type: 'unscramble-strips', segments: N }`：图片被横切成 N 条倒序存放时，应用在 GPU 上还原。离线文件保存原图，显示时再还原。
-- `resolveImage` 返回 `{ url, headers?, width?, height?, cacheKey? }`。失败时应用递增 `retry` 再调用，插件可以借此换服务器。
+- `resolveImage` 返回 `{ url, headers?, width?, height?, cacheKey? }`。原生阅读器可在失败后递增 `retry` 再调用，插件可以借此更换服务器。图片请求与换源合计最多再尝试两轮。收到限流、验证或取消信号时停止。
 - `thumbnails(id, page)` 返回 `{ thumbnails: [...], hasNext }`。
 
 ### 视频：`videos`

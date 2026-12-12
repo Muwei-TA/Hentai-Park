@@ -10,9 +10,12 @@ export function challengePage(body:string):boolean {
     /(?:window\.)?_cf_chl_opt\s*=|id\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(body)||
     !body.includes('<')&&/^\s*(?:Just a moment|Attention Required)\b/i.test(body);
 }
+export function challengeHeader(value: string | null | undefined): boolean {
+  return typeof value === 'string' && /(?:^|,)\s*challenge\s*(?:,|$)/i.test(value);
+}
 export function responseChallenge(response:{status:number;headers:Record<string,string>;body:string},native=false):'BLOCKED'|'CLOUDFLARE'|undefined {
   const {status,headers,body}=response;
   if(native&&![403,429,503].includes(status))return;
   if(status===403&&(!native||/cloudflare/i.test(headers.server??''))&&firewallPage(body))return 'BLOCKED';
-  if(headers['cf-mitigated']==='challenge'||(!native||/cloudflare/i.test(headers.server??''))&&challengePage(native?body.slice(0,4096):body))return 'CLOUDFLARE';
+  if(challengeHeader(headers['cf-mitigated'])||(!native||/cloudflare/i.test(headers.server??''))&&challengePage(native?body.slice(0,4096):body))return 'CLOUDFLARE';
 }

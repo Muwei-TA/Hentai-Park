@@ -187,6 +187,27 @@
     },
   };
 
+  function responseHeader(response, name) {
+    const headers = response?.headers;
+    if (!headers || headers[name] !== undefined) return headers?.[name];
+    for (const key in headers) if (key.toLowerCase() === name) return headers[key];
+  }
+
+  function challengeHeader(response) {
+    return /(?:^|,)\s*challenge\s*(?:,|$)/i.test(responseHeader(response, 'cf-mitigated') || '');
+  }
+
+  function stopAutomaticRetry(response) {
+    return Number(response?.status) === 429 || response?.confirmationRequired === true ||
+      responseHeader(response, 'retry-after') !== undefined || challengeHeader(response);
+  }
+
+  // A host that already identified the site response records its manual
+  // verification target. Preserve the legacy fallback for unclassified errors.
+  function siteChallenge(error) {
+    return error?.code === ErrorCode.CLOUDFLARE && error.diagnostics?.reason === 'SITE_CHALLENGE';
+  }
+
   function createHttp(source, invocation) {
     const defaults = source.network || {};
 
@@ -215,17 +236,22 @@
         /you have been blocked|why have i been blocked|error(?:\s+code)?[\s:]*10(?:0[69]|20)\b/i.test(body.replace(/<[^>]+>/g, ' '));
     }
 
-    function shouldBrowserFallback(response) {
+    function challengeResponse(res, o) {
+      const responseType = String(responseHeader(res, 'content-type') || '').toLowerCase();
+      return challengeHeader(res) ||
+        (responseType.includes('text/html') &&
+          /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*<\/title>|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(responseText(res, o)));
+    }
+
+    function shouldBrowserFallback(response, request) {
       const status = Number(response?.status);
-      // 403/429 can be request-layer challenges or rate limits that a real
-      // browser session may clear. Ordinary 5xx responses are origin-side
-      // failures; opening a browser cannot repair them and only adds latency.
-      return status === 403 || status === 429;
+      // Explicit verification and server cooldowns go back to the caller.
+      return status === 403 && !stopAutomaticRetry(response) && !challengeResponse(response, request);
     }
 
     function shouldRetryInBrowser(error, request) {
       if (!canBrowserFallback(request) || !error) return false;
-      if (error.code === ErrorCode.CLOUDFLARE) return true;
+      if (error.code === ErrorCode.CLOUDFLARE) return !siteChallenge(error);
       if (error.code !== ErrorCode.NETWORK) return false;
       // The native transport already classifies failures. Browser fallback is
       // useful for a transient connection failure, but it cannot repair DNS,
@@ -288,7 +314,7 @@
         try {
           res = await native().request(nativeRequest);
           if (firewallBlocked(res, o)) throw new ParkError(ErrorCode.BLOCKED, '站点拒绝了当前网络的访问，请更换网络或代理后重试', {status: 403, diagnostics: {reason: 'FIREWALL_BLOCKED'}});
-          if (shouldBrowserFallback(res) && canBrowserFallback(o)) {
+          if (shouldBrowserFallback(res, o) && canBrowserFallback(o)) {
             try {
               res = await native().request({...o, mode: 'browser'});
               fallbackAttempted = true;
@@ -320,11 +346,7 @@
       if (address && res.confirmationRequired) {
         throw new ParkError(ErrorCode.CONFIRM_REQUIRED, '站点验证暂未完成', {url: address.href, status: res.status});
       }
-      const responseType = String(res.headers['content-type'] || '').toLowerCase();
-      const challenge = res.headers['cf-mitigated'] === 'challenge' ||
-        (responseType.includes('text/html') &&
-          /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']|<title[^>]*>\s*(?:Just a moment(?:\.{3}|…)?\s*<\/title>|Attention Required!?\s*\|\s*Cloudflare\b)/i.test(responseText(res, o)));
-      if (address && challenge && ((['GET', 'HEAD'].includes(String(o.method).toUpperCase()) && o.body == null) ||
+      if (address && challengeResponse(res, o) && ((['GET', 'HEAD'].includes(String(o.method).toUpperCase()) && o.body == null) ||
         (String(o.method).toUpperCase() === 'POST' && o.readOnly === true && typeof o.body === 'string')) && o.bodyBase64 == null) {
         throw new ParkError(ErrorCode.CONFIRM_REQUIRED, '站点验证暂未完成', {url: address.href, status: res.status});
       }
@@ -419,7 +441,7 @@
     }
     function recoverable(error) {
       if (error?.code === 'TIMEOUT') return true;
-      if (error?.code === 'CLOUDFLARE' && error.status === 403) return true;
+      if (error?.code === ErrorCode.CLOUDFLARE && error.status === 403) return !siteChallenge(error);
       if (error?.code === 'BLOCKED' && error.diagnostics?.reason === 'FIREWALL_BLOCKED') return true;
       return error?.code === 'NETWORK' &&
         ['DNS', 'CONNECTION', 'CONNECT_TIMEOUT', 'RECEIVE_TIMEOUT', 'SEND_TIMEOUT', 'NETWORK'].includes(error.diagnostics?.reason);
@@ -433,11 +455,12 @@
           if (!candidate || candidate === failed) continue;
           try {
             const probe = await requestAt(source, candidate, '/', {method: 'GET', timeout: 12000});
+            if (!probe.ok && stopAutomaticRetry(probe)) return '';
             if (!probe.ok || !config.verify(probe.body)) continue;
             source.store.set('resolvedOrigin', candidate);
             return candidate;
           } catch (error) {
-            if (error?.code === 'CANCELLED') throw error;
+            if (error?.code === 'CANCELLED' || error?.code === ErrorCode.CONFIRM_REQUIRED || siteChallenge(error)) throw error;
           }
         }
         return '';
@@ -463,13 +486,17 @@
         if (failure?.code === 'NETWORK' && failure.diagnostics?.reason === 'DNS' && !failure.status) {
           failure = new ParkError(ErrorCode.NETWORK, '网络连接失败', {diagnostics: failure.diagnostics});
         }
-        if (!replayable || (failure ? !recoverable(failure) : ![403, 502, 503, 504].includes(response.status))) {
+        const retry = failure ? recoverable(failure) :
+          [403, 502, 503, 504].includes(response.status) && !stopAutomaticRetry(response);
+        if (!replayable || !retry) {
           if (failure) throw failure;
           return {response, origin: base};
         }
         let next = '';
         try { next = await refresh(source, base); }
-        catch (error) { if (error?.code === 'CANCELLED') throw error; }
+        catch (error) {
+          if (error?.code === 'CANCELLED' || error?.code === ErrorCode.CONFIRM_REQUIRED || siteChallenge(error)) throw error;
+        }
         if (!next) {
           if (failure) throw failure;
           return {response, origin: base};

@@ -209,7 +209,8 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
 ### 網路
 
-- `network.mode: 'auto'`（預設）：先使用原生 HTTP；HTTPS 同源 GET / HEAD 且無請求體的請求遇到 Cloudflare、HTTP 403、429 或可恢復的連線錯誤時，自動重試一次瀏覽器請求。DNS、TLS、逾時、回應串流及一般 5xx 不啟動瀏覽器，避免增加延遲。目標必須屬於外掛宣告的網域，瀏覽器回退仍受同源與重新導向限制。
+- `network.mode: 'auto'`（預設）先使用原生 HTTP。對宣告網域內的 HTTPS 同源唯讀請求（沒有請求本文的 GET / HEAD 或標記 `readOnly: true` 的文字 POST），一般 403 或可恢復的連線錯誤可觸發一次瀏覽器回退。同源與重新導向限制維持不變。DNS、TLS、逾時、回應串流錯誤及一般 5xx 不觸發瀏覽器回退。
+- HTTP 429、含有 `Retry-After` 的錯誤回應，以及明確要求站點驗證的回應（例如 `cf-mitigated: challenge`）都會停止自動瀏覽器回退與切換網域。辨識到站內唯讀驗證頁時會傳回 `CONFIRM_REQUIRED`，使用者仍可手動確認。
 - `network.mode: 'native'`: 強制使用原生 HTTP、持久化 Cookie 和使用者代理。偵測到 Cloudflare 時回傳 `CLOUDFLARE`，可在應用程式內重試；錯誤附有站內驗證位址時，可選擇「去確認」開啟頁面。
 
   文件可在宣告範圍內進行同協定、同連接埠導覽。未指定請求 `origin` 時，使用目標站點 URL 的 origin。回應保留最終 `url`。
@@ -297,6 +298,8 @@ account: {
 吃瓜外掛宣告 `type: 'article', category: 'feed'`，列表作品填寫 `mediaKind: 'article'`。`detail(id)` 的非空 `blocks` 依原站順序使用 `{type: 'text', text}`、`{type: 'image', url}`、`{type: 'video', id}`；圖片須為公網 HTTPS，影片 ID 須穩定，播放時以 `videos(id, videoId)` 取得地址。`tagLinks` 使用 `{name, url}`，URL 須屬於宣告的源網域並由 `searchLink` 處理。正文與臨時媒體地址不進入一般詳情快取，收藏與歷史只保存摘要。
 
 `Park.createDomainResolver({initialOrigin, accept, discover, verify})` 從可信發布頁尋找候選，以 `accept` 限制站點地址並以 `verify` 檢查首頁，成功來源存入該源的私有 store。`resolver.request(this, path, options)` 回傳 `{response, origin}`；僅對 403、502/503/504、逾時及可分類連線/DNS 故障切換。GET、HEAD 與同時標記 `readOnly`、`allowDomainRetry` 的公開查詢 POST 可重放；非白名單請求標頭、憑證錯誤、取消與其他寫入不切換。跳轉須同源，瀏覽器及媒體權限不會自動擴大。
+
+收到 429、含有 `Retry-After` 的錯誤回應或明確的驗證要求時，停止自動切換，檢查候選首頁時亦同。
 
 ## 音聲目錄與字幕
 
@@ -400,7 +403,7 @@ WorkItem 的全部欄位，再加：
 
 - `fallbacks`：備用映象，主地址失敗時依次嘗試。
 - `transform: { type: 'unscramble-strips', segments: N }`：圖片被橫切成 N 條倒序存放時，應用在 GPU 上還原。離線檔案儲存原圖，顯示時再還原。
-- `resolveImage` 返回 `{ url, headers?, width?, height?, cacheKey? }`。失敗時應用遞增 `retry` 再呼叫，外掛可以藉此換伺服器。
+- `resolveImage` 返回 `{ url, headers?, width?, height?, cacheKey? }`。原生閱讀器可在失敗後遞增 `retry` 再呼叫，外掛可藉此更換伺服器。圖片請求與換源合計最多再嘗試兩輪。收到限流、驗證或取消訊號時停止。
 - `thumbnails(id, page)` 返回 `{ thumbnails: [...], hasNext }`。
 
 ### 影片：`videos`

@@ -220,7 +220,8 @@ async filterOptions({scope, feed, filter, keyword, values}) {
 
 ### Red
 
-- `network.mode: 'auto'` (por defecto): primero usa HTTP nativo. En solicitudes GET/HEAD HTTPS del mismo origen sin cuerpo, los desafíos de Cloudflare, HTTP 403, 429 o errores de conexión recuperables activan un único reintento en el navegador. DNS, TLS, tiempos de espera, errores de flujo de respuesta y respuestas 5xx normales no activan el navegador para evitar latencia adicional. El destino debe estar dentro de los dominios declarados por la fuente y se mantienen las restricciones de mismo origen y redirección.
+- `network.mode: 'auto'` (predeterminado) intenta primero HTTP nativo. Un 403 normal o un fallo de conexión recuperable permite un único intento en el navegador para lecturas HTTPS del mismo origen en dominios declarados. Se admiten GET/HEAD sin cuerpo y POST de texto marcados con `readOnly: true`. Se respetan los límites de origen y redirección. Los fallos de DNS, TLS, tiempo de espera, flujo de respuesta y los 5xx normales no abren el navegador.
+- HTTP 429, los errores con `Retry-After` y las solicitudes explícitas de verificación como `cf-mitigated: challenge` detienen el cambio automático de navegador o dominio. Al identificar una página de verificación en una lectura permitida del sitio, el entorno devuelve `CONFIRM_REQUIRED`. El usuario puede verificar el acceso manualmente.
 - `network.mode: 'native'`: Fuerza HTTP nativo con cookies persistentes y el proxy configurado. Una comprobación de Cloudflare devuelve `CLOUDFLARE` para reintentar en la app; si el error incluye una URL de verificación del sitio, el usuario puede abrir su página de confirmación.
 
   Los documentos navegan entre dominios declarados con el mismo protocolo y puerto. Si no se indica, el `origin` de la petición se obtiene de la URL del sitio de destino. La respuesta conserva la `url` final.
@@ -308,6 +309,8 @@ Al cerrar sesión, la aplicación elimina del origen de cookieUrl solo las clave
 Las fuentes de artículos declaran `type: 'article', category: 'feed'` y usan `mediaKind: 'article'` en las listas. `detail(id)` devuelve `blocks` no vacíos y ordenados con `{type: 'text', text}`, `{type: 'image', url}` o `{type: 'video', id}`. Las imágenes requieren HTTPS público; el ID de vídeo es estable y `videos(id, videoId)` obtiene la dirección al reproducir. Los `tagLinks` opcionales usan `{name, url}` dentro de los dominios declarados y se procesan con `searchLink`. El cuerpo y las direcciones temporales no se guardan en la caché normal; favoritos e historial conservan resúmenes.
 
 `Park.createDomainResolver({initialOrigin, accept, discover, verify})` obtiene candidatos de una página de publicación fiable, comprueba el origen y la portada, y guarda el origen válido en el store privado de la fuente. `resolver.request(this, path, options)` devuelve `{response, origin}` y cambia ante 403, 502/503/504, tiempo agotado o errores de conexión/DNS clasificados. Solo se repiten GET, HEAD y consultas POST públicas con `readOnly` y `allowDomainRetry`. No se cambia con cabeceras no permitidas, errores de certificado, cancelación u otras escrituras. Las redirecciones permanecen en el mismo origen y no se amplían permisos del navegador ni de medios.
+
+El cambio automático se detiene ante un 429, un error con `Retry-After` o una solicitud explícita de verificación, incluso al comprobar la portada de un candidato.
 
 ## Carpetas de voz y subtítulos
 
@@ -411,7 +414,7 @@ Devuelve `searchTerm` solo para etiquetas cuya intersección se haya verificado,
 
 - `fallbacks`: espejos que se prueban en orden si falla la dirección principal.
 - `transform: { type: 'unscramble-strips', segments: N }`: para imágenes cortadas en N tiras guardadas al revés, que se restauran en la GPU. Los archivos sin conexión guardan la imagen original y se restauran al mostrarse.
-- `resolveImage` devuelve `{ url, headers?, width?, height?, cacheKey? }`. Si falla, la app vuelve a llamar con un `retry` mayor, lo que permite cambiar de servidor.
+- `resolveImage` devuelve `{ url, headers?, width?, height?, cacheKey? }`. Si falla, el lector nativo puede incrementar `retry` y llamar de nuevo al complemento para cambiar de servidor. La lectura y la renovación de la URL de la imagen comparten hasta dos rondas adicionales. Se detienen ante límites de frecuencia, solicitudes de verificación o cancelación.
 - `thumbnails(id, page)` devuelve `{ thumbnails: [...], hasNext }`.
 
 ### Vídeo: `videos`
