@@ -15,7 +15,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +44,17 @@ internal fun comicSpreads(aspects: List<Double>, dual:Boolean, cover:Boolean, sp
             i++
         }
     }
+}
+
+// 宽图的两屏共享原页码。跳页与恢复进度都先定位阅读顺序中的第一屏。
+internal fun List<ComicSpread>.firstScreen(page: Int): Int {
+    var low = 0
+    var high = size
+    while (low < high) {
+        val middle = (low + high) ushr 1
+        if (this[middle].last < page) low = middle + 1 else high = middle
+    }
+    return if (low < size && this[low].first <= page) low else -1
 }
 
 @Composable
@@ -112,14 +130,14 @@ internal fun ComicPagedImage(frame:ComicFrame,filter:ColorFilter?,animate:Boolea
                 }
             }
         }else{
-            val image=remember(f.image,spread.half){
-                val bitmap=f.image
-                if(spread.half==0 || bitmap.width<2)bitmap else {
-                    val mid=bitmap.width/2
-                    Bitmap.createBitmap(bitmap,if(spread.half<0)0 else mid,0,if(spread.half<0)mid else bitmap.width-mid,bitmap.height)
-                }
+            val painter = remember(f.image, spread.half) {
+                val image = f.image.asImageBitmap()
+                val middle = image.width / 2
+                val left = if (spread.half > 0) middle else 0
+                val right = if (spread.half < 0 && middle > 0) middle else image.width
+                BitmapPainter(image, IntOffset(left, 0), IntSize(right - left, image.height))
             }
-            Image(image.asImageBitmap(),"${f.page+1} / ${f.count}",Modifier.fillMaxSize(),contentScale=ContentScale.Fit,colorFilter=filter)
+            Image(painter,"${f.page+1} / ${f.count}",Modifier.fillMaxSize(),contentScale=ContentScale.Fit,colorFilter=filter)
         }
     }
 }
@@ -137,22 +155,46 @@ internal fun ComicChapterEnd(prefs:ReaderPreferences,hasNext:Boolean,next:()->Un
 @Composable
 internal fun ComicProgressBar(page:Int,count:Int,ready:Boolean,prefs:ReaderPreferences,chapter:Int,chapterCount:Int,
     changeChapter:(Int)->Unit,seek:(Int)->Unit) {
-    var dragging by remember { mutableStateOf<Float?>(null) }
-    val value=dragging ?: page.toFloat()
-    BoxWithConstraints(Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal=12.dp)) {
-        val compact=maxWidth.value/androidx.compose.ui.platform.LocalDensity.current.fontScale < 360f
-        Column {
-            if(compact)Text("${Math.round(value)+1} / $count",Modifier.align(Alignment.CenterHorizontally))
-            Row(verticalAlignment=Alignment.CenterVertically){
-                IconButton(onClick={changeChapter(-1)},enabled=chapter>0){
+    var dragging by remember(count, ready) { mutableStateOf<Float?>(null) }
+    val value = dragging ?: page.toFloat()
+    val current = Math.round(value) + 1
+    val label = "$current / $count"
+    val description = prefs.tr("阅读进度")
+    val style = MaterialTheme.typography.labelLarge.copy(textDirection = TextDirection.Ltr)
+    val buttons = IconButtonDefaults.iconButtonColors(
+        contentColor = ParkScrims.onScrim, disabledContentColor = ParkScrims.onScrim.copy(alpha = .38f)
+    )
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(ParkGap.xs)) {
+        val compact = maxWidth.value / androidx.compose.ui.platform.LocalDensity.current.fontScale < 320f
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (compact) Text(label, Modifier.padding(top = ParkGap.xs), style = style)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(ParkGap.xs)) {
+                IconButton(onClick={changeChapter(-1)},enabled=chapter>0,colors=buttons) {
                     Icon(androidx.compose.ui.res.painterResource(R.drawable.previous_chapter),prefs.tr("上一章"))
                 }
-                if(!compact)Text((Math.round(value)+1).toString())
-                Slider(value=value,onValueChange={dragging=it},modifier=Modifier.weight(1f),
-                    valueRange=0f..(count-1).coerceAtLeast(1).toFloat(),enabled=count>1 && ready,
-                    onValueChangeFinished={val at=Math.round(dragging ?: page.toFloat());dragging=null;seek(at)})
-                if(!compact)Text(count.toString())
-                IconButton(onClick={changeChapter(1)},enabled=chapter in 0 until chapterCount-1){
+                if (!compact) Text(current.toString(), style = style)
+                Slider(
+                    value = value,
+                    onValueChange = { dragging = it },
+                    modifier = Modifier.weight(1f).semantics {
+                        contentDescription = description
+                        stateDescription = label
+                    },
+                    colors = SliderDefaults.colors(
+                        thumbColor = ParkScrims.onScrim,
+                        activeTrackColor = ParkScrims.onScrim,
+                        inactiveTrackColor = ParkScrims.control,
+                    ),
+                    valueRange = 0f..(count - 1).coerceAtLeast(1).toFloat(),
+                    enabled = count > 1 && ready,
+                    onValueChangeFinished = {
+                        val at = Math.round(dragging ?: page.toFloat())
+                        dragging = null
+                        seek(at)
+                    },
+                )
+                if (!compact) Text(count.toString(), style = style)
+                IconButton(onClick={changeChapter(1)},enabled=chapter in 0 until chapterCount-1,colors=buttons) {
                     Icon(androidx.compose.ui.res.painterResource(R.drawable.next_chapter),prefs.tr("下一章"))
                 }
             }

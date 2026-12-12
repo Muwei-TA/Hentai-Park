@@ -25,30 +25,34 @@ internal class HomeFeed(val arguments: String, val proxy: String) {
         private set
 
     suspend fun load(context: Context, source: String, retry: Boolean = false) {
-        if (loading || (!retry && (error != null || automaticPaused || !more))) return
-        if (retry && (restartRequired || !more)) {
-            page = 1
-            offset = 0
-            cursor = null
-            seen.clear()
-            cursors.clear()
-            items.clear()
-            more = true
-            restartRequired = false
-        }
+        if (loading || (!retry && (error != null || automaticPaused || !more || restartRequired))) return
+        var restart = retry && (restartRequired || !more)
         loading = true
         error = null
         automaticPaused = false
         try {
             repeat(3) {
                 val args = JSONArray(arguments)
-                args.getJSONObject(1).put("page", page).put("offset", offset).put("cursor", cursor)
+                args.getJSONObject(1)
+                    .put("page", if (restart) 1 else page)
+                    .put("offset", if (restart) 0 else offset)
+                    .put("cursor", if (restart) null else cursor)
                 val result = sourceCall(context, proxy) { service, request ->
                     val response = service.browse(source, BrowseMethod.FEED, args.toString(), request)
                     try { JSONObject(requireNotNull(response.content)) } finally { response.confirmation?.close() }
                 }
                 val raw = result.optJSONArray("sections").objects().flatMap { it.optJSONArray("items").objects() } +
                     result.optJSONArray("items").objects()
+                // 刷新失败或被取消时，保留仍可浏览的书架和上次的分页边界。
+                if (restart) {
+                    page = 1
+                    offset = 0
+                    seen.clear()
+                    cursors.clear()
+                    items.clear()
+                    restartRequired = false
+                    restart = false
+                }
                 val fresh = raw.filter { it.optString("id").let { id -> id.isNotBlank() && seen.add(id) } }
                 items.addAll(fresh)
                 more = result.optBoolean("hasNext")

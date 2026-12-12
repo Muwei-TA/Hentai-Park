@@ -22,8 +22,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
@@ -1032,6 +1034,42 @@ internal class PositionWriter(val context: Context, val key: ChapterKey, val tit
 
 private enum class VideoDisplay { Inline, Portrait, Landscape }
 
+private fun videoClock(seconds: Long): String = if (seconds >= 3600) {
+    "%d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60)
+} else {
+    "%d:%02d".format(seconds / 60, seconds % 60)
+}
+
+@Composable
+private fun VideoGestureFeedback(feedback: State<VideoFeedback?>, prefs: ReaderPreferences, modifier: Modifier) {
+    val value = feedback.value ?: return
+    val label = when (value) {
+        is VideoFeedback.Seek -> "${videoClock(value.seconds)} / ${videoClock(value.duration)}"
+        is VideoFeedback.Volume -> "${prefs.tr("音量")}  ${value.percent}%"
+        is VideoFeedback.Brightness -> "${prefs.tr("亮度")}  ${value.percent}%"
+        VideoFeedback.Boost -> "${prefs.tr("播放速度")}  2×"
+    }
+    val fraction = when (value) {
+        is VideoFeedback.Seek -> value.seconds.toFloat() / value.duration.coerceAtLeast(1)
+        is VideoFeedback.Volume -> value.percent / 100f
+        is VideoFeedback.Brightness -> value.percent / 100f
+        VideoFeedback.Boost -> null
+    }
+    ParkMediaPanel(modifier) {
+        Column(
+            Modifier.padding(horizontal = ParkGap.xl, vertical = ParkGap.m),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(ParkGap.s),
+        ) {
+            Text(label, style = MaterialTheme.typography.titleMedium)
+            if (fraction != null) LinearProgressIndicator(
+                progress = { fraction.coerceIn(0f, 1f) }, modifier = Modifier.width(128.dp),
+                color = ParkScrims.onScrim, trackColor = ParkScrims.control,
+            )
+        }
+    }
+}
+
 internal data class VideoQueueActions(
     val label: String,
     val open: () -> Unit,
@@ -1115,7 +1153,7 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     }
     var saveError by remember { mutableStateOf(false) }
     var menu by rememberSaveable { mutableStateOf<String?>(null) }
-    var preview by remember { mutableStateOf<Long?>(null) }
+    val preview = remember { mutableStateOf<VideoFeedback?>(null) }
     var webPosition by rememberSaveable { mutableStateOf<Double?>(null) }
     var webPaused by rememberSaveable { mutableStateOf(true) }
     val audio=remember(context) { context.getSystemService(android.media.AudioManager::class.java) }
@@ -1123,10 +1161,15 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
     fun streamVolume()=audio.getStreamVolume(stream).toFloat()/audio.getStreamMaxVolume(stream).coerceAtLeast(1)
     var volume by remember { mutableFloatStateOf(streamVolume()) }
     var unmutedVolume by rememberSaveable { mutableFloatStateOf(1f) }
-    fun changeVolume(level:Float) {
-        val max=audio.getStreamMaxVolume(stream)
-        audio.setStreamVolume(stream,Math.round(level.coerceIn(0f,1f)*max),0)
-        volume=streamVolume()
+    fun changeVolume(level: Float): Float {
+        val max = audio.getStreamMaxVolume(stream)
+        val step = Math.round(level.coerceIn(0f, 1f) * max)
+        val current = audio.getStreamVolume(stream)
+        if (current != step) {
+            audio.setStreamVolume(stream, step, 0)
+            volume = streamVolume()
+        } else volume = current.toFloat() / max.coerceAtLeast(1)
+        return volume
     }
     fun mute() {
         val actual=streamVolume()
@@ -1140,6 +1183,9 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         onDispose { context.contentResolver.unregisterContentObserver(observer) }
     }
     val fullscreen = displayMode != VideoDisplay.Inline
+    LaunchedEffect(fullscreen, web) {
+        if (fullscreen || web != null && menu == "volume") menu = null
+    }
     var controlsVisible by remember { mutableStateOf(false) }
     val activity = LocalContext.current.activity()
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -1339,15 +1385,20 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                 webPaused = true
                 attempt++
             }) { Icon(painterResource(R.drawable.refresh_action), prefs.tr("刷新")) }
-        } else if (!fullscreen && queue == null) Row {
-            TextButton(onClick = { leave(back) }) { Text(prefs.tr("返回")) }
-            Text(chapter.title, Modifier.padding(12.dp), maxLines = 1)
-        } else if (!fullscreen && queue != null) Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
-            verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        } else if (!fullscreen) Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = ParkGap.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             IconButton(onClick = { leave(back) }) { Icon(painterResource(R.drawable.back_action), prefs.tr("返回")) }
-            Text(chapter.title, Modifier.weight(1f).padding(start = 20.dp), maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = queue.open) { Text(queue.label) }
+            Column(Modifier.weight(1f).padding(horizontal = ParkGap.s)) {
+                Text(work.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
+                if (chapter.title.isNotBlank() && chapter.title != work.title) {
+                    Text(chapter.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            queue?.let { TextButton(onClick = it.open) { Text(it.label) } }
         }
         if (error == null && webTarget != null) {
             BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -1386,24 +1437,33 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                         size.width > 0 && size.width * size.pixelWidthHeightRatio < size.height -> VideoDisplay.Portrait
                         else -> VideoDisplay.Landscape
                     })
-                }, { controlsVisible = it }) { ms -> preview = ms } },
-                    update = { it.updateFullscreen(fullscreen) }, onRelease = { it.detach() }, modifier = Modifier.fillMaxSize())
+                }, { controlsVisible = it }) { value -> preview.value = value } },
+                    update = {
+                        it.updateFullscreen(fullscreen)
+                        it.shortcutsEnabled = menu == null
+                    }, onRelease = { it.detach() }, modifier = Modifier.fillMaxSize())
                 if (controlsVisible) {
                     val landscape = displayMode == VideoDisplay.Landscape
-                    FilledTonalButton(
-                        onClick = { changeDisplay(if (landscape) VideoDisplay.Portrait else VideoDisplay.Landscape) },
-                        modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd).displayCutoutPadding().padding(8.dp)
-                    ) { Text(prefs.tr(if (landscape) "竖屏展开" else "横屏播放")) }
-                    if (fullscreen && queue != null) TextButton(onClick = queue.open,
-                        modifier = Modifier.align(androidx.compose.ui.Alignment.TopStart).displayCutoutPadding().padding(8.dp)) {
-                        Text(queue.label)
+                    val overlay = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = ParkScrims.strong, contentColor = ParkScrims.onScrim,
+                    )
+                    Row(
+                        Modifier.align(Alignment.TopCenter).fillMaxWidth().displayCutoutPadding().padding(ParkGap.s),
+                        horizontalArrangement = Arrangement.spacedBy(ParkGap.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            if (fullscreen && queue != null) FilledTonalButton(onClick = queue.open, colors = overlay) {
+                                Text(queue.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = { changeDisplay(if (landscape) VideoDisplay.Portrait else VideoDisplay.Landscape) },
+                            colors = overlay,
+                        ) { Text(prefs.tr(if (landscape) "竖屏展开" else "横屏播放")) }
                     }
                 }
-                preview?.let { ms ->
-                    val seconds = ms / 1000
-                    Text("%d:%02d".format(seconds / 60, seconds % 60),
-                        Modifier.align(androidx.compose.ui.Alignment.Center), style = MaterialTheme.typography.titleLarge)
-                }
+                VideoGestureFeedback(preview, prefs, Modifier.align(Alignment.Center).padding(ParkGap.m))
             }
         } else {
             fun retryPlayback() {
@@ -1434,7 +1494,10 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
         }
         if (queue?.saveFailed == true) Text(prefs.tr("保存失败"))
         if (saveError) TextButton(onClick = { save() }) { Text(prefs.tr("保存失败，请重试")) }
-        if (!fullscreen) Row(Modifier.horizontalScroll(rememberScrollState())) {
+        if (!fullscreen) Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = ParkGap.s),
+            horizontalArrangement = Arrangement.spacedBy(ParkGap.s, Alignment.CenterHorizontally),
+        ) {
             queue?.previous?.let { TextButton(onClick = { leave(it) }) { Text(prefs.tr("上一集")) } }
             queue?.next?.let { TextButton(onClick = { leave(it) }) { Text(prefs.tr("下一集")) } }
             if (work.chapters.size > 1) Box {
@@ -1470,8 +1533,12 @@ private fun ChapterVideo(store:ProgressStore,work:LibraryWork,chapter:OfflineCha
                     }) }
                 }
             }
-            if (webTarget == null) TextButton(onClick = { menu = if (menu == "volume") null else "volume" }) { Text(prefs.tr("音量")) }
+            if (webTarget == null) FilledTonalButton(onClick = { menu = if (menu == "volume") null else "volume" }) {
+                Text("${prefs.tr("音量")}  ${Math.round(volume * 100)}%")
+            }
         }
-        if (menu == "volume") Slider(volume, ::changeVolume, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+        if (!fullscreen && webTarget == null && menu == "volume") Slider(
+            volume, { changeVolume(it) }, modifier = Modifier.fillMaxWidth().padding(horizontal = ParkGap.page)
+        )
     }
 }

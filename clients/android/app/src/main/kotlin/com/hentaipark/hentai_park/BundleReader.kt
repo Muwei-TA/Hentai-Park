@@ -12,13 +12,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -26,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -72,33 +72,34 @@ internal fun BundleReader(store: ProgressStore, work: LibraryWork, chapter: Offl
     }
     BackHandler(selected != null || folder != null, onBack = ::up)
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
-        TextButton(onClick = ::up) { Text(prefs.tr("返回")) }
-        error?.let { Failure(it, prefs::tr) { retry++ }; return@Column }
         val book = contents
-        if (book == null) { CircularProgressIndicator(); return@Column }
-        val byId = remember(book) { book.entries.associateBy(BundleEntry::id) }
+        val byId = remember(book) { book?.entries?.associateBy(BundleEntry::id).orEmpty() }
         val entry = byId[selected]
+        val gallery = entry?.kind == "image" || (entry?.kind == "video" && book?.kind != "voice")
+        if (!gallery) TextButton(onClick = ::up) { Text(prefs.tr("返回")) }
+        error?.let { Failure(it, prefs::tr) { retry++ }; return@Column }
+        if (book == null) { CircularProgressIndicator(); return@Column }
         if (entry != null) {
             if(book.kind=="voice" && entry.kind in setOf("audio","video")){
                 val tracks=remember(book,entry.parent){voiceTracks(book.entries.filter{it.parent==entry.parent}.map{VoiceSibling(it.id,it.name,it.kind,it.subtitles)})}
                 VoicePlayer(store,prefs,work.source,work.workId,work.title,tracks,entry.id,key,::up)
                 return@Column
             }
-            Text(entry.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 16.dp))
-            if (entry.kind == "image" || entry.kind == "video") {
+            if (gallery) {
                 val images = remember(book, entry.parent) {
                     book.entries.filter { it.kind in listOf("image", "video") && it.parent == entry.parent }
                 }
-                val pager = rememberPagerState(initialPage = images.indexOf(entry).coerceAtLeast(0)) { images.size }
-                val scope = rememberCoroutineScope()
-                var zoomed by remember(pager.currentPage) { mutableStateOf(false) }
-                LaunchedEffect(pager.currentPage) { selected = images[pager.currentPage].id }
-                HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = !zoomed) { page ->
-                    if (images[page].kind == "image" || page == pager.settledPage)
-                        BundleResource(store, key, images[page], prefs, true, onZoom = { if (pager.currentPage == page) zoomed = it },
-                            onStep = { step -> (page+step).takeIf { it in images.indices }?.let { scope.launch { pager.animateScrollToPage(it) } } })
+                GalleryPager(images.indexOf(entry), images.size, prefs, ::up,
+                    title = { images[it].name }, select = { selected = images[it].id },
+                ) { page, settled, onZoom, onStep ->
+                    if (images[page].kind == "image" || settled) {
+                        BundleResource(store, key, images[page], prefs, true, onZoom, onStep)
+                    }
                 }
-            } else BundleResource(store, key, entry, prefs, true, onShareReturn = ::up)
+            } else {
+                Text(entry.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 16.dp))
+                BundleResource(store, key, entry, prefs, true, onShareReturn = ::up)
+            }
             return@Column
         }
         val attached = remember(book) { book.blocks.mapNotNull { it.asset }.toSet() }
@@ -202,21 +203,39 @@ private fun BundleResource(store: ProgressStore, key: ChapterKey, entry: BundleE
 }
 
 @Composable
-internal fun ArticleBitmap(image: Bitmap, description: String, expanded: Boolean, onZoom: (Boolean) -> Unit = {}, onStep: (Int) -> Unit = {}, maxScale:Float=2.5f) {
+internal fun ArticleBitmap(image: Bitmap, description: String, expanded: Boolean, onZoom: (Boolean) -> Unit = {}, onStep: (Int) -> Unit = {}, maxScale:Float=8f) {
     if (!expanded) {
         Image(image.asImageBitmap(), description, Modifier.fillMaxWidth().aspectRatio(image.width.toFloat() / image.height))
     } else {
-        var zoom by remember { mutableFloatStateOf(1f) }
-        var pan by remember { mutableStateOf(Offset.Zero) }
-        fun update(value: Float) { zoom = value; onZoom(value > 1f); if (value == 1f) pan = Offset.Zero }
+        var zoom by remember(image) { mutableFloatStateOf(1f) }
+        var pan by remember(image) { mutableStateOf(Offset.Zero) }
+        var focalPoint by remember(image) { mutableStateOf(Offset.Zero) }
         var size by remember { mutableStateOf(IntSize.Zero) }
+        val zoomChanged by rememberUpdatedState(onZoom)
+        fun fit() = minOf(size.width.toFloat() / image.width, size.height.toFloat() / image.height)
+        // 以实际显示的图像为界，避免横图放大后仍能把画面拖进上下留白。
+        fun bounds(scale: Float): Offset {
+            val ratio = fit() * scale
+            return Offset(
+                (image.width * ratio - size.width).coerceAtLeast(0f) / 2f,
+                (image.height * ratio - size.height).coerceAtLeast(0f) / 2f,
+            )
+        }
+        fun transformTo(target: Float, focal: Offset, drag: Offset = Offset.Zero) {
+            val scale = target.coerceIn(1f, maxScale)
+            val limit = bounds(scale)
+            val offset = (pan - focal) * (scale / zoom) + focal + drag
+            pan = if (scale == 1f) Offset.Zero else Offset(
+                offset.x.coerceIn(-limit.x, limit.x),
+                offset.y.coerceIn(-limit.y, limit.y),
+            )
+            if ((scale > 1f) != (zoom > 1f)) zoomChanged(scale > 1f)
+            zoom = scale
+        }
         val rtl=androidx.compose.ui.platform.LocalLayoutDirection.current==LayoutDirection.Rtl
         val turn by rememberUpdatedState(onStep)
         val transform = rememberTransformableState { factor, drag, _ ->
-            update((zoom * factor).coerceIn(1f, maxScale))
-            val dx = size.width * (zoom - 1f) / 2
-            val dy = size.height * (zoom - 1f) / 2
-            pan = Offset((pan.x + drag.x).coerceIn(-dx, dx), (pan.y + drag.y).coerceIn(-dy, dy))
+            transformTo(zoom * factor, focalPoint, drag)
         }
         Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
             Image(image.asImageBitmap(), description, Modifier.fillMaxSize()
@@ -230,18 +249,31 @@ internal fun ArticleBitmap(image: Bitmap, description: String, expanded: Boolean
                         do {
                             val event=awaitPointerEvent(PointerEventPass.Initial)
                             multi=multi || event.changes.size>1
+                            if (multi) {
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                if (centroid.isSpecified) focalPoint = centroid - Offset(size.width / 2f, size.height / 2f)
+                            }
                             event.changes.find{it.id==down.id}?.let{end=it.position}
                         } while(event.changes.any{it.pressed})
                         val delta=end-down.position
-                        val room=size.width*(initialZoom-1f)/2 + if(delta.x>0) -initialPan else initialPan
+                        val room=bounds(initialZoom).x + if(delta.x>0) -initialPan else initialPan
                         if(initialZoom>1f && !multi && kotlin.math.abs(delta.x)>kotlin.math.abs(delta.y)
                             && kotlin.math.abs(delta.x)-room>=48.dp.toPx()){
                             turn(if((delta.x<0)!=rtl) 1 else -1)
                         }
                     }
                 }
-                .pointerInput(image) { detectTapGestures(onDoubleTap = { update(if (zoom > 1f) 1f else 2f) }) }
-                .onSizeChanged { size = it }
+                .pointerInput(image, maxScale) {
+                    detectTapGestures(onDoubleTap = { position ->
+                        val fillWidth = size.width / (image.width * fit()).coerceAtLeast(1f)
+                        transformTo(if (zoom > 1f) 1f else maxOf(2f, fillWidth),
+                            position - Offset(size.width / 2f, size.height / 2f))
+                    })
+                }
+                .onSizeChanged {
+                    size = it
+                    transformTo(zoom, Offset.Zero)
+                }
                 .transformable(state = transform, canPan = { zoom > 1f })
                 .graphicsLayer { scaleX = zoom; scaleY = zoom; translationX = pan.x; translationY = pan.y })
         }

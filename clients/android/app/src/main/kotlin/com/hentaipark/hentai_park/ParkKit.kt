@@ -18,10 +18,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -62,6 +66,38 @@ internal object ParkScrims {
     val faint = Color(0x26000000)
     val onScrim = Color(0xFFFFFFFF)
     val control = Color(0x33FFFFFF)
+    val panel = Color(0xE61B1917)
+}
+
+@Composable
+internal fun ParkMediaPanel(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.extraLarge,
+        color = ParkScrims.panel,
+        contentColor = ParkScrims.onScrim,
+        border = BorderStroke(0.5.dp, ParkScrims.control),
+        shadowElevation = 4.dp,
+        content = content,
+    )
+}
+
+@Composable
+internal fun ParkWordmark(modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.titleLarge) {
+    val colors = MaterialTheme.colorScheme
+    Text(
+        buildAnnotatedString {
+            append("Hentai")
+            withStyle(SpanStyle(color = colors.primary)) { append("Park") }
+        },
+        modifier = modifier,
+        color = colors.onSurface,
+        style = style,
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 internal fun coverBorderStroke(colors: ColorScheme) =
@@ -149,10 +185,10 @@ internal fun ParkCapsuleChip(
     ) {
         Surface(
             shape = shape,
-            color = if (selected) colors.secondaryContainer else colors.surfaceContainerLow,
+            color = if (selected) colors.secondaryContainer else colors.surfaceContainer,
             contentColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
             border = BorderStroke(
-                width = if (selected) 1.dp else 0.8.dp,
+                width = 1.dp,
                 color = if (selected) colors.primary else colors.outlineVariant,
             ),
         ) {
@@ -392,28 +428,40 @@ internal fun ShelfSkeletonRow(
 internal fun ParkSectionHeader(
     title: String,
     modifier: Modifier = Modifier,
-    titleStyle: TextStyle = MaterialTheme.typography.titleMedium.copy(
+    titleStyle: TextStyle = MaterialTheme.typography.titleLarge.copy(
         fontFamily = FontFamily.Serif,
         fontWeight = FontWeight.SemiBold,
     ),
     trailing: (@Composable () -> Unit)? = null,
 ) {
-    Row(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .padding(start = ParkGap.page, end = ParkGap.s),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = title,
-            style = titleStyle,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        if (trailing != null) {
-            Spacer(Modifier.width(ParkGap.s))
-            trailing()
+        val compact = maxWidth.value / androidx.compose.ui.platform.LocalDensity.current.fontScale < 280
+        val titleText: @Composable (Modifier) -> Unit = { titleModifier ->
+            Text(
+                text = title,
+                style = titleStyle,
+                maxLines = if (compact) 2 else 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = titleModifier.semantics { heading() },
+            )
+        }
+        if (compact && trailing != null) {
+            Column(Modifier.fillMaxWidth()) {
+                titleText(Modifier.fillMaxWidth())
+                Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) { trailing() }
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                titleText(Modifier.weight(1f))
+                if (trailing != null) {
+                    Spacer(Modifier.width(ParkGap.m))
+                    trailing()
+                }
+            }
         }
     }
 }

@@ -16,7 +16,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,16 +63,13 @@ internal fun HomeBar(
     val colors = MaterialTheme.colorScheme
     var menuExpanded by remember { mutableStateOf(false) }
     val activeScope = activeScopeFilterText(prefs)
-    val density = LocalDensity.current
-    val compactTop = density.fontScale <= 1.25f
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = ParkGap.page, vertical = ParkGap.xs),
-        shape = RoundedCornerShape(24.dp),
-        color = colors.surfaceContainerLow,
-        border = BorderStroke(0.8.dp, colors.outlineVariant),
+        shape = RoundedCornerShape(ParkRadii.large),
+        color = colors.surfaceContainer,
     ) {
         FlowRow(
             modifier = Modifier
@@ -84,7 +80,7 @@ internal fun HomeBar(
         ) {
             Box(
                 modifier = Modifier
-                    .heightIn(min = if (compactTop) 44.dp else 48.dp)
+                    .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .clickable(
                         role = Role.Button,
@@ -94,15 +90,7 @@ internal fun HomeBar(
                     .padding(end = 8.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                Text(
-                    text = "HentaiPark",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontFamily = FontFamily.Serif,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
-                    color = colors.onSurface,
-                )
+                ParkWordmark()
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -127,15 +115,15 @@ internal fun HomeBar(
                 IconButton(onClick = onSearch) {
                     Box(
                         modifier = Modifier
-                            .size(34.dp)
-                            .background(colors.secondaryContainer, CircleShape),
+                            .size(36.dp)
+                            .background(colors.primary, CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             painterResource(R.drawable.search_action),
                             contentDescription = prefs.tr("搜索"),
-                            modifier = Modifier.size(18.dp),
-                            tint = colors.onSecondaryContainer,
+                            modifier = Modifier.size(20.dp),
+                            tint = colors.onPrimary,
                         )
                     }
                 }
@@ -221,6 +209,7 @@ internal fun DomainLinks(
         item(key = "subscriptions") {
             ParkCapsuleChip(
                 label = prefs.tr("订阅"),
+                leadingIcon = R.drawable.subscription_alert,
                 selected = false,
                 onClick = subscriptions,
                 isTab = false,
@@ -229,6 +218,7 @@ internal fun DomainLinks(
         item(key = "all-sites") {
             ParkCapsuleChip(
                 label = prefs.tr("全部站点"),
+                leadingIcon = R.drawable.grid_action,
                 selected = false,
                 onClick = allSites,
                 isTab = false,

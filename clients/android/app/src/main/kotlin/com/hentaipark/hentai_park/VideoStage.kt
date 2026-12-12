@@ -19,6 +19,7 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.TimeBar
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 internal tailrec fun Context.activity(): Activity? = when (this) {
@@ -27,16 +28,37 @@ internal tailrec fun Context.activity(): Activity? = when (this) {
     else -> null
 }
 
+internal sealed interface VideoFeedback {
+    data class Seek(val seconds: Long, val duration: Long) : VideoFeedback
+    data class Volume(val percent: Int) : VideoFeedback
+    data class Brightness(val percent: Int) : VideoFeedback
+    data object Boost : VideoFeedback
+}
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-internal class VideoStage(context: Context, val playback: Player, val volume:()->Float, val changeVolume: (Float) -> Unit, val mute:()->Unit,
-                          val fullscreen: (Boolean) -> Unit, controlsVisible: (Boolean) -> Unit,
-                          val preview: (Long?) -> Unit) : FrameLayout(context) {
+internal class VideoStage(
+    context: Context,
+    private val playback: Player,
+    private val volume: () -> Float,
+    private val changeVolume: (Float) -> Float,
+    private val mute: () -> Unit,
+    private val fullscreen: (Boolean) -> Unit,
+    controlsVisible: (Boolean) -> Unit,
+    private val preview: (VideoFeedback?) -> Unit,
+) : FrameLayout(context) {
     private val display = PlayerView(context).apply {
         player = playback
+        setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
         setFullscreenButtonClickListener { fullscreen(it) }
         setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { controlsVisible(it == View.VISIBLE) })
     }
-    fun updateFullscreen(active: Boolean) = display.setFullscreenButtonState(active)
+    private var expanded = false
+    var shortcutsEnabled = true
+    fun updateFullscreen(active: Boolean) {
+        if (expanded == active) return
+        expanded = active
+        display.setFullscreenButtonState(active)
+    }
     private val window = context.activity()?.window
     private val initialBrightness = window?.attributes?.screenBrightness ?: -1f
     private var requestedBrightness:Float?=null
@@ -57,17 +79,69 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
         hostLifecycle?.addObserver(observer)
     }
     override fun onDetachedFromWindow() {
+        cancelGesture()
         hostLifecycle?.removeObserver(observer)
         hostLifecycle=null
         brightness(initialBrightness)
         super.onDetachedFromWindow()
     }
-    override fun dispatchKeyEvent(event:KeyEvent):Boolean {
-        if (event.keyCode==KeyEvent.KEYCODE_M && event.hasNoModifiers()) {
-            if (event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) mute()
-            return true
+    private val dismissFeedback = Runnable { preview(null) }
+    private fun flash(value: VideoFeedback) {
+        removeCallbacks(dismissFeedback)
+        preview(value)
+        postDelayed(dismissFeedback, 900)
+    }
+    private fun moveBy(deltaMs: Long) {
+        if (!playback.isCurrentMediaItemSeekable || playback.isCurrentMediaItemLive || playback.duration <= 0) return
+        val position = (playback.currentPosition + deltaMs).coerceIn(0L, playback.duration)
+        playback.seekTo(position)
+        flash(VideoFeedback.Seek(position / 1000, playback.duration / 1000))
+    }
+    private fun togglePlayback() {
+        if (playback.playWhenReady && playback.playbackState != Player.STATE_ENDED) playback.pause()
+        else {
+            if (playback.playbackState == Player.STATE_ENDED) playback.seekToDefaultPosition()
+            playback.play()
         }
-        return super.dispatchKeyEvent(event)
+    }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!shortcutsEnabled || !event.hasNoModifiers() || !hasWindowFocus() ||
+            !event.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD)) return super.dispatchKeyEvent(event)
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val first = down && event.repeatCount == 0
+        // 保留遥控器、时间轴和有焦点的原生按钮的方向键导航。
+        val focus = findFocus()
+        val control = focus is TimeBar || (focus != null && focus !is ViewGroup && focus.isClickable)
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_SPACE -> {
+                if (control) return super.dispatchKeyEvent(event)
+                if (first) togglePlayback()
+            }
+            KeyEvent.KEYCODE_K -> if (first) togglePlayback()
+            KeyEvent.KEYCODE_M -> if (first) {
+                mute()
+                flash(VideoFeedback.Volume((volume() * 100).roundToInt()))
+            }
+            KeyEvent.KEYCODE_F -> if (first) fullscreen(!expanded)
+            KeyEvent.KEYCODE_ESCAPE -> {
+                if (!expanded) return super.dispatchKeyEvent(event)
+                if (first) fullscreen(false)
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (control) return super.dispatchKeyEvent(event)
+                if (down) moveBy(if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -10_000 else 10_000)
+            }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (control) return super.dispatchKeyEvent(event)
+                if (down) {
+                    val delta = if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) .05f else -.05f
+                    val level = changeVolume((volume() + delta).coerceIn(0f, 1f))
+                    flash(VideoFeedback.Volume((level * 100).roundToInt()))
+                }
+            }
+            else -> return super.dispatchKeyEvent(event)
+        }
+        return true
     }
     private val density = resources.displayMetrics.density
     private enum class Drag { SEEK, BRIGHTNESS, VOLUME }
@@ -88,6 +162,7 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
             playback.currentMediaItem != null && !playback.isCurrentMediaItemLive) {
             previousSpeed = playback.playbackParameters.speed
             playback.setPlaybackSpeed(2f)
+            preview(VideoFeedback.Boost)
         }
     }
 
@@ -113,18 +188,27 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
         val original = previousSpeed ?: return false
         previousSpeed = null
         playback.setPlaybackSpeed(original)
+        preview(null)
         return true
+    }
+    private fun cancelGesture() {
+        enabledStart = false
+        drag = null
+        lastTap = 0L
+        endBoost()
+        removeCallbacks(dismissFeedback)
+        preview(null)
+        parent?.requestDisallowInterceptTouchEvent(false)
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) {
-            enabledStart = false
-            endBoost()
-        }
+        if (!hasWindowFocus) cancelGesture()
     }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                removeCallbacks(dismissFeedback)
+                preview(null)
                 x0 = event.x
                 y0 = event.y
                 drag = null
@@ -132,9 +216,6 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
                     !controlAt(display, event.rawX.toInt(), event.rawY.toInt())
                 startTime = playback.currentPosition
                 target = startTime
-                startVolume = volume()
-                startBrightness = window?.attributes?.screenBrightness?.takeIf { it >= 0 } ?:
-                    (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
                 if (enabledStart) postDelayed(boost, ViewConfiguration.getLongPressTimeout().toLong())
             }
             MotionEvent.ACTION_MOVE -> if (enabledStart && width > 0 && height > 0) {
@@ -144,12 +225,18 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
                     removeCallbacks(boost)
                     if (previousSpeed != null) return true
                     drag = when {
-                        abs(dx) > abs(dy) && playback.isCurrentMediaItemSeekable -> Drag.SEEK
+                        abs(dx) > abs(dy) && playback.isCurrentMediaItemSeekable &&
+                            !playback.isCurrentMediaItemLive && playback.duration > 0 -> Drag.SEEK
                         abs(dy) >= abs(dx) && x0 < width / 3f -> Drag.BRIGHTNESS
                         abs(dy) >= abs(dx) && x0 > width * 2 / 3f -> Drag.VOLUME
                         else -> null
                     }
                     if (drag != null) {
+                        if (drag == Drag.VOLUME) startVolume = volume()
+                        if (drag == Drag.BRIGHTNESS) {
+                            startBrightness = window?.attributes?.screenBrightness?.takeIf { it >= 0 } ?:
+                                (Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
+                        }
                         lastTap = 0
                         cancelChild(event)
                         parent.requestDisallowInterceptTouchEvent(true)
@@ -159,14 +246,18 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
                     Drag.SEEK -> {
                         val duration = playback.duration.coerceAtLeast(0)
                         target = (startTime + dx.toDouble() / width * minOf(duration, 120000L)).roundToLong().coerceIn(0, duration)
-                        preview(target)
+                        preview(VideoFeedback.Seek(target / 1000, duration / 1000))
                     }
                     Drag.BRIGHTNESS -> {
                         val level=(startBrightness-dy/height).coerceIn(0f,1f)
                         requestedBrightness=level
                         brightness(level)
+                        preview(VideoFeedback.Brightness((level * 100).roundToInt()))
                     }
-                    Drag.VOLUME -> changeVolume((startVolume - dy / height).coerceIn(0f, 1f))
+                    Drag.VOLUME -> {
+                        val level = changeVolume((startVolume - dy / height).coerceIn(0f, 1f))
+                        preview(VideoFeedback.Volume((level * 100).roundToInt()))
+                    }
                     null -> return super.dispatchTouchEvent(event)
                 }
                 return true
@@ -190,10 +281,9 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
                         lastTap = 0
                         cancelChild(event)
                         when {
-                            x0 <= width * .2f && playback.isCurrentMediaItemSeekable -> playback.seekTo((startTime - 5000).coerceAtLeast(0))
-                            x0 >= width * .8f && playback.isCurrentMediaItemSeekable -> playback.seekTo(minOf(startTime + 5000, playback.duration.coerceAtLeast(0)))
-                            playback.playWhenReady -> playback.pause()
-                            else -> playback.play()
+                            x0 <= width * .2f && playback.isCurrentMediaItemSeekable -> moveBy(-5000)
+                            x0 >= width * .8f && playback.isCurrentMediaItemSeekable -> moveBy(5000)
+                            else -> togglePlayback()
                         }
                         return true
                     }
@@ -206,7 +296,7 @@ internal class VideoStage(context: Context, val playback: Player, val volume:()-
         return super.dispatchTouchEvent(event)
     }
     fun detach() {
-        endBoost()
+        cancelGesture()
         display.setControllerVisibilityListener(null as PlayerView.ControllerVisibilityListener?)
         display.player = null
         window?.let { w ->

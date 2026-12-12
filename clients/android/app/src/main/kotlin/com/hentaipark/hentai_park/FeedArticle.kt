@@ -66,7 +66,7 @@ internal fun FeedArticle(
     }
     selected?.takeIf { it in media.indices }?.let { index ->
         BackHandler { selected = null }
-        DetailGallery(source, id, title, media, index, images, prefs) { selected = it }
+        DetailGallery(source, id, title, media, index, images, prefs, { selected = null }) { selected = it }
         return
     }
     UseReaderToolbar()

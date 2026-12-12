@@ -31,7 +31,7 @@ internal fun RootNavigation(selected: Int, prefs: ReaderPreferences, select: (In
     val icon: @Composable (Int) -> Unit = { i -> Icon(painterResource(if(i==selected) activeIcons[i] else rootIcons[i]), contentDescription = null) }
     if (rail) {
         Row(Modifier.fillMaxSize()) {
-            NavigationRail(windowInsets = WindowInsets(0.dp), containerColor = MaterialTheme.colorScheme.surface) {
+            NavigationRail(windowInsets = WindowInsets(0.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                 rootLabels.forEachIndexed { i, label ->
                     NavigationRailItem(selected == i, { select(i) }, {
                         BadgedBox(badge = { if (badges.getOrNull(i)?.let { it > 0 } == true) Badge { Text(badges[i].toString()) } }) { icon(i) }
@@ -44,7 +44,7 @@ internal fun RootNavigation(selected: Int, prefs: ReaderPreferences, select: (In
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f).fillMaxWidth()) { content() }
             if (window.smallestScreenWidthDp < 600) {
-                Row(Modifier.fillMaxWidth().height(68.dp).background(MaterialTheme.colorScheme.surface).selectableGroup()) {
+                Row(Modifier.fillMaxWidth().height(68.dp).background(MaterialTheme.colorScheme.surfaceContainerLow).selectableGroup()) {
                     for ((i, key) in rootLabels.withIndex()) {
                         val active = selected == i
                         val colors = MaterialTheme.colorScheme
@@ -52,11 +52,11 @@ internal fun RootNavigation(selected: Int, prefs: ReaderPreferences, select: (In
                             Modifier.weight(1f).fillMaxHeight().selectable(selected=active, role=Role.Tab, onClick={select(i)}),
                             horizontalAlignment=Alignment.CenterHorizontally, verticalArrangement=Arrangement.Center
                         ) {
-                            Box(Modifier.size(64.dp, 32.dp).then(if(active) Modifier.background(colors.secondaryContainer, CircleShape) else Modifier),
+                            Box(Modifier.size(60.dp, 32.dp).then(if(active) Modifier.background(colors.primary, CircleShape) else Modifier),
                                 contentAlignment=Alignment.Center) {
                                 BadgedBox(badge={ if ((badges.getOrNull(i) ?: 0) > 0) Badge { Text(badges[i].toString()) } }) {
                                     Icon(painterResource(if(active) activeIcons[i] else rootIcons[i]), null,
-                                        tint=if(active) colors.onSecondaryContainer else colors.onSurfaceVariant)
+                                        tint=if(active) colors.onPrimary else colors.onSurfaceVariant)
                                 }
                             }
                             Spacer(Modifier.height(4.dp))
@@ -66,12 +66,12 @@ internal fun RootNavigation(selected: Int, prefs: ReaderPreferences, select: (In
                             val line = with(density) { style.lineHeight.toDp().coerceAtMost((style.lineHeight.value * 1.3f).dp).toSp() }
                             BasicText(prefs.tr(key), style=style.copy(fontSize=labelSize, lineHeight=line, letterSpacing=.2.sp,
                                 fontWeight=if(active) FontWeight.SemiBold else FontWeight.Medium,
-                                color=if(active) colors.onSurface else colors.onSurfaceVariant), maxLines=1, softWrap=false,
+                                color=if(active) colors.primary else colors.onSurfaceVariant), maxLines=1, softWrap=false,
                                 autoSize=TextAutoSize.StepBased(minFontSize=minOf(8f, labelSize.value).sp, maxFontSize=labelSize))
                         }
                     }
                 }
-            } else NavigationBar(windowInsets = WindowInsets(0.dp), containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
+            } else NavigationBar(windowInsets = WindowInsets(0.dp), containerColor = MaterialTheme.colorScheme.surfaceContainerLow, tonalElevation = 0.dp) {
                 rootLabels.forEachIndexed { i, label ->
                     NavigationBarItem(selected == i, { select(i) }, {
                         BadgedBox(badge = { if (badges.getOrNull(i)?.let { it > 0 } == true) Badge { Text(badges[i].toString()) } }) { icon(i) }

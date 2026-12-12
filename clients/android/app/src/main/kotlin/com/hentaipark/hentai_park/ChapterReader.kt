@@ -35,7 +35,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -115,6 +118,7 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
     }
     var page by remember { mutableIntStateOf(0) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var bitmapCropped by remember { mutableStateOf(false) }
     var previousTime by remember { mutableLongStateOf(0L) }
     var savedPage by remember { mutableIntStateOf(-1) }
     val progressLock = remember { Mutex() }
@@ -138,9 +142,9 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val dual = mode != 0 && (prefs.readerDual == "always" || prefs.readerDual == "landscape" && landscape)
     val spreads = remember(known,dual,prefs.readerCoverSingle,prefs.readerSplitWide,mode) {
-        comicSpreads(known,dual,prefs.readerCoverSingle,prefs.readerSplitWide,mode==2)
+        if (mode == 0) emptyList() else comicSpreads(known,dual,prefs.readerCoverSingle,prefs.readerSplitWide,mode==2)
     }
-    val firstSpread = remember(spreads,page) { spreads.indexOfFirst { page in it.first..it.last } }
+    val firstSpread = remember(spreads,page) { spreads.firstScreen(page) }
     val screen = firstSpread + if(secondHalf && firstSpread>=0 && spreads[firstSpread].half!=0) 1 else 0
     val spread = spreads.getOrNull(screen)
     LaunchedEffect(attempt) {
@@ -167,7 +171,8 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
             overridden = storedMode != null
             val index = (initialPage?.takeUnless { opened }?.toLong() ?: progress?.pageIndex ?: work.historyPage.takeIf { work.historyChapter == chapter.id } ?: 0L)
                 .coerceIn(0L, (count - 1).toLong()).toInt()
-            val image = withContext(Dispatchers.IO) { decode(loaded, index, prefs.crop, request) }
+            val crop = prefs.crop
+            val image = withContext(Dispatchers.IO) { decode(loaded, index, crop, request) }
             var committed = progress?.pageUpdatedMs ?: 0L
             val resumeChapter = if(prefs.incognito || opened)chapter.id else withContext(Dispatchers.IO) {
                 store.lastReadChapter(work.source,work.workId)
@@ -176,7 +181,7 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
                 val first = PageTurn(key, chapter.id, chapter.title, index.toLong(), count.toLong(), maxOf(committed+1,System.currentTimeMillis()))
                 committed = withContext(Dispatchers.IO) { store.turnReaderPage(first,prefs.deleteAfterRead,request).pageUpdatedMs ?: 0L }
             }
-            page = index; savedPage = index; bitmap = image; opened = true
+            page = index; savedPage = index; bitmap = image; bitmapCropped = crop; opened = true
             if (initialPage != null) initialPageConsumed()
             if (known[index] == 0.0) known = known.toMutableList().also { it[index] = image.width.toDouble()/image.height }
             previousTime = committed
@@ -186,15 +191,21 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
         catch (e: Exception) { error = "加载失败" }
         finally { loading = false }
     }
-    DisposableEffect(pages, page, bitmap, prefs.preloadPages) {
-        val current = pages
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val preloadCount = prefs.preloadPages
+    val crop = prefs.crop
+    DisposableEffect(pages, page, bitmap, preloadCount, crop, lifecycleState) {
+        val current = pages ?: return@DisposableEffect onDispose {}
+        val start = page + 1
+        val end = minOf(count, start + preloadCount)
+        if (bitmap == null || start >= end || lifecycleState != Lifecycle.State.RESUMED) {
+            return@DisposableEffect onDispose {}
+        }
         val preload = Request()
         val job = scope.launch(Dispatchers.IO) {
-            if (current != null && bitmap != null) {
-                for (ahead in page+1 until minOf(count,page+1+prefs.preloadPages)) {
-                    try { current.image(ahead, prefs.crop, true, preload).close() }
-                    catch (_: StorageException) { break }
-                }
+            for (ahead in start until end) {
+                try { current.image(ahead, crop, true, preload).close() }
+                catch (_: StorageException) { break }
             }
         }
         onDispose { preload.cancel(); job.cancel(); job.invokeOnCompletion { preload.close() } }
@@ -237,12 +248,15 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
         scope.launch {
             try {
                 val crop=prefs.crop
-                val images = withContext(Dispatchers.IO) {
+                // 切到同一张宽图的另一半只改变绘制区域，避免重复读取、解码或预加载。
+                val reuse = bitmap?.takeIf { next.first == page && next.half != 0 && bitmapCropped == crop }
+                val images = if (reuse != null) mapOf(page to reuse) else withContext(Dispatchers.IO) {
                     (next.first..next.last).associateWith { decode(current,it,crop,request) }
                 }
                 savePosition(next.last)
                 page = next.first
                 bitmap = images.getValue(next.first)
+                bitmapCropped = crop
                 companion = if (next.first!=next.last) next.last to images.getValue(next.last) else null
                 companionCropped=crop
                 secondHalf=next.half!=0 && target>0 && spreads[target-1].first==next.first
@@ -285,7 +299,6 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
         }
         if(delta!=0){move(delta);true}else false
     }
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     if (lifecycleState == Lifecycle.State.RESUMED && !options && !choosingMode && selectedPage == null) {
         DisposableEffect(activity) {
             activity?.readerKey = { handleKey(it) }
@@ -329,18 +342,20 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
     }
     suspend fun selectMode(value:Int?) {
         val selectedPage=page
-        val image=if(mode==0) pages?.let { current -> withContext(Dispatchers.IO){decode(current,selectedPage,prefs.crop,request)} } else null
+        val crop = prefs.crop
+        val image=if(mode==0) pages?.let { current -> withContext(Dispatchers.IO){decode(current,selectedPage,crop,request)} } else null
         withContext(Dispatchers.IO){store.setReaderMode(key,value)}
-        if(image!=null)bitmap=image
+        if(image!=null){bitmap=image;bitmapCropped=crop}
         secondHalf=false;endPanel=false;overridden=value!=null;mode=value ?: prefs.readerMode
     }
-    val crop=prefs.crop
     LaunchedEffect(crop) {
         val images=pages ?: return@LaunchedEffect
+        // 长图模式下可见页由 ComicStrip 独立处理裁剪变化，切回翻页时由 selectMode 解码。
+        if (mode == 0) return@LaunchedEffect
         val selectedPage=page
         try {
             val result=withContext(Dispatchers.IO){decode(images,selectedPage,crop,request)}
-            if(page==selectedPage && pages===images)bitmap=result
+            if(page==selectedPage && pages===images){bitmap=result;bitmapCropped=crop}
         }
         catch(e:CancellationException){throw e}catch(_:Exception){error="图片加载失败"}
     }
@@ -442,33 +457,62 @@ private fun ComicChapterContent(store: ProgressStore, work: LibraryWork, chapter
             }
             if(settings.amount("readerDim")>0f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha=settings.amount("readerDim"))))
             if(settings.amount("readerWarm")>0f) Box(Modifier.fillMaxSize().background(Color(0xffff9800).copy(alpha=settings.amount("readerWarm"))))
-            if(!overlay && settings.flag("readerShowPageNumber")) Surface(Modifier.align(Alignment.BottomEnd).padding(12.dp), color = Color.Black.copy(alpha = .7f),
-                shape = MaterialTheme.shapes.small) {
-                Text(label, Modifier.padding(horizontal = 12.dp, vertical = 6.dp), color = Color.White,
-                    style = LocalTextStyle.current.copy(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr))
+            if(!overlay && settings.flag("readerShowPageNumber")) Surface(
+                Modifier.align(Alignment.BottomEnd).displayCutoutPadding().padding(ParkGap.m),
+                color = ParkScrims.strong, shape = MaterialTheme.shapes.extraLarge,
+            ) {
+                Text(label, Modifier.padding(horizontal = ParkGap.m, vertical = 6.dp), color = ParkScrims.onScrim,
+                    style = MaterialTheme.typography.labelLarge.copy(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr))
             }
         }
+        if (loading && bitmap != null) LinearProgressIndicator(
+            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
+        )
         if(overlay) {
-            Surface(Modifier.align(Alignment.TopCenter).fillMaxWidth(),color=Color.Black.copy(alpha=.8f),contentColor=Color.White) {
-                Row(Modifier.statusBarsPadding(),verticalAlignment=Alignment.CenterVertically) {
+            val panel = Modifier.displayCutoutPadding().padding(horizontal = ParkGap.m, vertical = ParkGap.s)
+                .widthIn(max = 760.dp).fillMaxWidth()
+            ParkMediaPanel(Modifier.align(Alignment.TopCenter).statusBarsPadding().then(panel)) {
+                Row(Modifier.padding(ParkGap.xs), verticalAlignment=Alignment.CenterVertically) {
                     IconButton(onClick=back){Icon(painterResource(R.drawable.back_action),prefs.tr("返回"))}
-                    Column(Modifier.weight(1f)){Text(work.title,maxLines=1);Text(listOfNotNull(chapter.title,prefs.tr("离线阅读").takeIf { fromDownload }).joinToString(" · "),maxLines=1,style=MaterialTheme.typography.labelMedium)}
+                    Column(Modifier.weight(1f).padding(horizontal = ParkGap.xs)) {
+                        Text(work.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
+                        Text(listOfNotNull(chapter.title, prefs.tr("离线阅读").takeIf { fromDownload }).joinToString(" · "),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
+                            color = ParkScrims.onScrim.copy(alpha = .8f))
+                    }
                     Box {
-                        IconButton(onClick={choosingMode=true}){Icon(painterResource(R.drawable.list_action),prefs.tr("阅读模式（仅本作）"))}
+                        IconButton(onClick={choosingMode=true}, enabled = !loading) {
+                            Icon(painterResource(R.drawable.settings_read),prefs.tr("阅读模式（仅本作）"))
+                        }
                         DropdownMenu(choosingMode,onDismissRequest={choosingMode=false}){
-                            comicModes.forEachIndexed { value,label -> DropdownMenuItem(text={Text(prefs.tr(label))},onClick={
-                                choosingMode=false;scope.launch {try{selectMode(value)}catch(e:CancellationException){throw e}catch(_:Exception){error="保存失败，请重试"}}
-                            }) }
+                            comicModes.forEachIndexed { value, label ->
+                                DropdownMenuItem(
+                                    text = { Text(prefs.tr(label)) },
+                                    modifier = Modifier.semantics { selected = value == mode },
+                                    trailingIcon = {
+                                        if (value == mode) Icon(painterResource(R.drawable.check_action), null)
+                                    },
+                                    onClick = {
+                                        choosingMode = false
+                                        scope.launch {
+                                            try { selectMode(value) }
+                                            catch (e: CancellationException) { throw e }
+                                            catch (_: Exception) { error = "保存失败，请重试" }
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                     IconButton(onClick={options=true}){Icon(painterResource(R.drawable.tune),prefs.tr("阅读设置"))}
                 }
             }
-            if(count>0) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),color=Color.Black.copy(alpha=.8f),contentColor=Color.White){
+            if(count>0) ParkMediaPanel(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().then(panel)) {
                 ComicProgressBar(page,count,!loading,prefs,chapterIndex,work.chapters.size,::changeChapter) { at ->
                     if(mode==0)scope.launch {strip?.scrollToItem(at)} else {
                         endPanel=false
-                        turn(spreads.indexOfFirst {at in it.first..it.last})
+                        turn(spreads.firstScreen(at))
                     }
                 }
             }

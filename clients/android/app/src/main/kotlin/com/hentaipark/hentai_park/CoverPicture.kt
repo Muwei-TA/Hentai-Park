@@ -55,27 +55,35 @@ private fun blurCover(source: Bitmap, size: IntSize, radius: Float): Bitmap {
     val scratch = IntArray(pixels.size)
     output.getPixels(pixels, 0, width, 0, 0, width, height)
     val reach = (scale * radius).roundToInt().coerceAtLeast(1)
-    fun pass(input: IntArray, result: IntArray, across: Int, lines: Int, transpose: Boolean) {
+    // 保留每次通道整除和边缘扩展规则；相邻像素只替换窗口两端的样本。
+    fun pass(input: IntArray, result: IntArray, across: Int, lines: Int) {
         val divisor = reach * 2 + 1
         for (line in 0 until lines) {
+            val base = line * across
+            var a = 0; var r = 0; var g = 0; var b = 0
+            for (delta in -reach..reach) {
+                val color = input[base + delta.coerceIn(0, across - 1)]
+                a += color ushr 24
+                r += (color ushr 16) and 255
+                g += (color ushr 8) and 255
+                b += color and 255
+            }
             for (offset in 0 until across) {
-                var a = 0; var r = 0; var g = 0; var b = 0
-                for (delta in -reach..reach) {
-                    val i = (offset + delta).coerceIn(0, across - 1)
-                    val color = input[if (transpose) i * width + line else line * width + i]
-                    a += color ushr 24
-                    r += (color ushr 16) and 255
-                    g += (color ushr 8) and 255
-                    b += color and 255
-                }
-                result[if (transpose) offset * width + line else line * width + offset] =
+                // 转置写入，下一遍仍可按行连续读取。
+                result[offset * lines + line] =
                     ((a / divisor) shl 24) or ((r / divisor) shl 16) or ((g / divisor) shl 8) or (b / divisor)
+                val remove = input[base + (offset - reach).coerceAtLeast(0)]
+                val add = input[base + (offset + reach + 1).coerceAtMost(across - 1)]
+                a += (add ushr 24) - (remove ushr 24)
+                r += ((add ushr 16) and 255) - ((remove ushr 16) and 255)
+                g += ((add ushr 8) and 255) - ((remove ushr 8) and 255)
+                b += (add and 255) - (remove and 255)
             }
         }
     }
     repeat(3) {
-        pass(pixels, scratch, width, height, false)
-        pass(scratch, pixels, height, width, true)
+        pass(pixels, scratch, width, height)
+        pass(scratch, pixels, height, width)
     }
     output.setPixels(pixels, 0, width, 0, 0, width, height)
     return output

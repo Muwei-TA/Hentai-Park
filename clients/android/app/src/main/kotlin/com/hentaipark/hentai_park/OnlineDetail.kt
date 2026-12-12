@@ -12,8 +12,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -273,7 +271,7 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
     val index=selected
     BackHandler(index!=null){selected=null}
     if(index!=null && media.isNotEmpty()){
-        DetailGallery(source,id,title,media,index,images,prefs) { selected=it }
+        DetailGallery(source, id, title, media, index, images, prefs, { selected = null }) { selected = it }
         return
     }
     var historyAttempt by remember(source,id){mutableIntStateOf(0)}
@@ -575,18 +573,13 @@ internal fun OnlineDetail(store:ProgressStore, source:String,id:String,preview:J
 
 @Composable
 internal fun DetailGallery(source: String, id: String, title: String, media: List<JSONObject>, index: Int,
-                           images: SourceImages?, prefs: ReaderPreferences, select: (Int) -> Unit) {
-    val scope=rememberCoroutineScope()
-    val pager=rememberPagerState(initialPage=index.coerceIn(media.indices)){media.size}
-    var zoom by remember(pager.currentPage){mutableStateOf(false)}
-    LaunchedEffect(pager.currentPage){select(pager.currentPage)}
-    Text("$title  ${pager.currentPage+1}/${media.size}",Modifier.padding(horizontal=16.dp),style=MaterialTheme.typography.titleMedium)
-    HorizontalPager(pager,Modifier.fillMaxSize(),userScrollEnabled=!zoom){page->
-        val block=media[page]
-        if(block.optString("type")=="image")
-            PostPicture(source,images,block,title,prefs,Modifier.fillMaxSize(),true,onZoom={if(pager.currentPage==page)zoom=it},
-                onStep={step->(page+step).takeIf{it in media.indices}?.let{scope.launch{pager.animateScrollToPage(it)}}})
-        else if(page==pager.settledPage) ArticleVideo(source,id,block,page,prefs)
+                           images: SourceImages?, prefs: ReaderPreferences, back: () -> Unit, select: (Int) -> Unit) {
+    UseReaderToolbar()
+    GalleryPager(index, media.size, prefs, back, title = { title }, select = select) { page, settled, onZoom, onStep ->
+        val block = media[page]
+        if (block.optString("type") == "image") {
+            PostPicture(source, images, block, title, prefs, Modifier.fillMaxSize(), true, onZoom, onStep)
+        } else if (settled) ArticleVideo(source, id, block, page, prefs)
     }
 }
 
@@ -681,6 +674,7 @@ internal fun PostPicture(source:String,images:SourceImages?,block:JSONObject,tit
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,prefs:ReaderPreferences) {
     val episode=block.optString("episodeId").ifBlank {block.optString("id").ifBlank {"media:$page"}}
@@ -690,7 +684,7 @@ private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,pre
     var failed by remember{mutableStateOf(false)}
     var retry by remember{mutableIntStateOf(0)}
     DisposableEffect(player,lifecycle){
-        val observer=LifecycleEventObserver{_,event->if(event==Lifecycle.Event.ON_PAUSE)player.pause()}
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) player.pause() }
         val listener=object:Player.Listener{override fun onPlayerError(error:PlaybackException){failed=true}}
         player.addListener(listener);lifecycle.addObserver(observer)
         onDispose{lifecycle.removeObserver(observer);player.removeListener(listener);player.release()}
@@ -708,14 +702,19 @@ private fun ArticleVideo(source:String,work:String,block:JSONObject,page:Int,pre
                 requireNotNull(session).location()
             }
             player.setMediaItem(MediaItem.fromUri(local));player.prepare()
-            player.playWhenReady=lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            player.playWhenReady=lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             awaitCancellation()
         }catch(e:CancellationException){throw e}
         catch(_:Exception){failed=true}
         finally{withContext(NonCancellable){watcher.cancelAndJoin();session?.close();request.close()}}
     }
     if(failed)Failure("媒体播放失败",prefs::tr){retry++}
-    else AndroidView(factory={PlayerView(it).apply{this.player=player}},modifier=Modifier.fillMaxSize())
+    else AndroidView(
+        factory = { PlayerView(it).apply { setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING) } },
+        update = { it.player = player },
+        onRelease = { it.player = null },
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable

@@ -36,6 +36,13 @@ android {
         versionName = packageVersion[1]
         if (abis.size == 1) ndk { abiFilters += abis }
     }
+    // Test builds can be installed alongside the signed app without replacing its data.
+    if (providers.gradleProperty("parkPreview").orNull == "true") {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+        }
+    }
     splits.abi {
         isEnable = abis.size > 1
         reset()

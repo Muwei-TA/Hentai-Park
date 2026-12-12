@@ -47,7 +47,7 @@ internal fun OnboardingFrame(
                 contentDescription=prefs.tr("第 {value0} 步，共 {value1} 步",mapOf("value0" to (step+1).toString(),"value1" to "3"))
             }, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 repeat(3) { index ->
-                    Spacer(Modifier.size(if (index == step) 28.dp else 12.dp, 4.dp).background(
+                    Spacer(Modifier.weight(1f).height(4.dp).background(
                         if (index <= step) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape))
                 }
             }
@@ -55,8 +55,12 @@ internal fun OnboardingFrame(
                 Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = if (phone) 32.dp else 28.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val extraTracking = if (phone) ((LocalDensity.current.fontScale - 1f).coerceIn(0f, 1f) * .06f).sp else 0.sp
-                    Text(title, Modifier.semantics { heading() }, style=MaterialTheme.typography.headlineMedium,
-                        letterSpacing=extraTracking, fontFamily=FontFamily.Serif)
+                    if (step == null || step == 0) {
+                        ParkWordmark(Modifier.semantics { heading() }, MaterialTheme.typography.headlineLarge)
+                    } else {
+                        Text(title, Modifier.semantics { heading() }, style=MaterialTheme.typography.headlineMedium,
+                            letterSpacing=extraTracking, fontFamily=FontFamily.Serif)
+                    }
                     Text(message, style=MaterialTheme.typography.bodyLarge,color = MaterialTheme.colorScheme.onSurfaceVariant)
                     body()
                 }
@@ -95,11 +99,17 @@ internal fun OnboardingSecondary(label: String, enabled: Boolean = true, onClick
 
 @Composable
 internal fun OnboardingPoint(icon: Int, text: String) {
-    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-        Surface(shape=CircleShape,color=MaterialTheme.colorScheme.secondaryContainer) {
-            Icon(painterResource(icon),null,Modifier.size(36.dp).padding(9.dp))
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = MaterialTheme.shapes.medium, color = colors.surfaceContainerLow) {
+        Row(Modifier.fillMaxWidth().padding(ParkGap.m), horizontalArrangement = Arrangement.spacedBy(ParkGap.m)) {
+            Box(
+                Modifier.size(32.dp).background(colors.secondaryContainer, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(painterResource(icon), null, Modifier.size(20.dp), tint = colors.onSecondaryContainer)
+            }
+            Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         }
-        Text(text,Modifier.weight(1f).padding(top=6.dp),style=MaterialTheme.typography.bodyMedium)
     }
 }
 

@@ -104,35 +104,21 @@ internal fun LazyListScope.homeShelves(home: HomeShelves, store: ProgressStore, 
         if (sites.isEmpty()) continue
         val expanded = category in prefs.expandedDomains
         if (domain.isEmpty()) item(key="domain/$category") {
-            Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            ParkSectionHeader(
+                title = prefs.tr(domainNames.getValue(category)),
+                modifier = Modifier.padding(top = ParkGap.m),
+            ) {
+                val choices = configurable[category].orEmpty()
+                if (choices.isNotEmpty()) FeaturedSite(home, prefs, choices)
+                if (sites.size > 1) ShelfToggle(prefs, category, true, expanded)
+                TextButton(
+                    onClick = { enter(category) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = PaddingValues(horizontal = ParkGap.s),
                 ) {
-                    Text(
-                        text = prefs.tr(domainNames.getValue(category)),
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontFamily = FontFamily.Serif,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val choices = configurable[category].orEmpty()
-                    if (choices.isNotEmpty()) FeaturedSite(home, prefs, choices)
-                    if (sites.size > 1) ShelfToggle(prefs, category, true, expanded)
-                    TextButton(
-                        onClick = { enter(category) },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp),
-                    ) {
-                        Text(prefs.tr("进入域"), style = MaterialTheme.typography.labelLarge)
-                    }
+                    Text(prefs.tr("进入域"), style = MaterialTheme.typography.labelLarge)
+                    Icon(painterResource(R.drawable.settings_next), null, Modifier.size(16.dp))
                 }
-                HorizontalDivider(
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                )
             }
         }
         val visible = if (domain.isNotEmpty() || expanded) sites else sites.take(1)
@@ -260,16 +246,17 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
     val visible = id !in prefs.hiddenHomeSources
     val arguments = remember(site) { site.entryArguments() }
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = ParkGap.page, end = ParkGap.s),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        SiteMark(id, site, prefs, 22.dp)
+        SiteMark(id, site, prefs, 26.dp)
         Text(
             text = site.optString("name", id),
-            modifier = Modifier.weight(1f).padding(start = 8.dp),
+            modifier = Modifier.weight(1f).padding(horizontal = ParkGap.s),
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
+            color = if (visible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
         ShelfToggle(prefs, id, false, visible)
@@ -285,10 +272,14 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
                 Text(prefs.tr("相册"), style = MaterialTheme.typography.labelLarge)
             }
         }
-        TextButton(
+        FilledTonalButton(
             onClick = { open(id, null) },
             modifier = Modifier.heightIn(min = 48.dp),
-            contentPadding = PaddingValues(horizontal = 8.dp),
+            contentPadding = PaddingValues(horizontal = ParkGap.m),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
         ) {
             Text(prefs.tr("进入"), style = MaterialTheme.typography.labelLarge)
             Spacer(Modifier.width(2.dp))
@@ -404,7 +395,7 @@ internal fun SiteWorkShelf(
     val kind = site.optString("type")
     val category = site.optString("category")
     val live = category == "live"
-    val shelfAspect = shelfGridAspect(rows, kind, category)
+    val shelfAspect = remember(rows, kind, category) { shelfGridAspect(rows, kind, category) }
     val translatedActive = translated && !live
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val wideWidth = if (wide.isSpecified) {
@@ -424,7 +415,7 @@ internal fun SiteWorkShelf(
         }
         LazyRow(
             state = position,
-            contentPadding = PaddingValues(horizontal = ParkGap.page, vertical = 2.dp),
+            contentPadding = PaddingValues(horizontal = ParkGap.page, vertical = ParkGap.s),
             horizontalArrangement = Arrangement.spacedBy(if (shelfAspect > 1f) 10.dp else 8.dp),
             verticalAlignment = Alignment.Top,
         ) {
@@ -455,7 +446,7 @@ internal fun SiteWorkShelf(
                         translated = translatedActive,
                     )
                     if (!live && !useOverlay) {
-                        Spacer(Modifier.height(5.dp))
+                        Spacer(Modifier.height(ParkGap.s))
                         RemoteText(title, translatedActive, prefs, style = titleStyle, maxLines = 2)
                     }
                 }
