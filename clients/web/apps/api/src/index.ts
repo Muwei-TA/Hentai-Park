@@ -505,9 +505,32 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           const join=resume?'JOIN':'LEFT JOIN';
           const where=resume?" WHERE h.source=? AND h.work_id=? AND h.chapter_id IS NOT NULL AND h.chapter_id<>'' AND (c.node_type IS NULL OR c.node_type NOT IN ('directory','other'))":categories===undefined?'':categories.length?' WHERE w.category IN ('+categories.map(()=>'?').join(',')+')':' WHERE 0';
           const workJoin=categories===undefined?'LEFT JOIN works w ON w.source=h.source AND w.work_id=h.work_id ':'JOIN works w ON w.source=h.source AND w.work_id=h.work_id ';
-          const columns='h.*,COALESCE(h.chapter_title,c.title) AS resolved_chapter_title,c.node_type,c.duration,c.read_state,w.title AS work_title,w.cover AS work_cover,w.media_kind AS work_media_kind,w.category AS work_category,w.metadata_json AS work_metadata_json';
-          const from=' FROM history h '+workJoin+join+' chapters c ON c.source=h.source AND c.work_id=h.work_id AND c.chapter_id=h.chapter_id'+where;
-          const sql=uniqueWorks?'SELECT * FROM (SELECT '+columns+',ROW_NUMBER() OVER (PARTITION BY h.source,h.work_id ORDER BY h.updated_at DESC,h.rowid DESC) AS work_rank'+from+') WHERE work_rank=1 ORDER BY updated_at DESC LIMIT ? OFFSET ?':'SELECT '+columns+from+' ORDER BY h.updated_at DESC LIMIT ? OFFSET ?';
+          const from = ' FROM history h ' + workJoin + join +
+            ' chapters c ON c.source=h.source AND c.work_id=h.work_id AND c.chapter_id=h.chapter_id' + where;
+          if (query.view === 'library') {
+            if (resume || uniqueWorks) throw bad('library view cannot be combined with resume or uniqueWorks');
+            // Favorites need one timestamp and the aggregate unread flag, not full chapter metadata.
+            const rows = db.db.prepare(`
+              SELECT h.source, h.work_id AS workId, MAX(h.updated_at) AS updatedAt,
+                     CASE WHEN MIN(CASE WHEN c.read_state='read' THEN 1 ELSE 0 END)=1
+                       THEN 'read' ELSE 'unread' END AS readState
+              ${from} GROUP BY h.source, h.work_id ORDER BY h.source, h.work_id LIMIT ? OFFSET ?
+            `).all(...(categories ?? []), limit, offset);
+            return { items: rows, page: { limit, nextCursor: nextCursor(offset, rows.length, limit) }, requestId: request.id };
+          }
+          // Walk idx_history_updated until the visible page fills. Use idx_history_work for
+          // both recency and the rowid tie-break, even when many timestamps are identical.
+          const latest = uniqueWorks ? (where ? ' AND ' : ' WHERE ') + `
+            NOT EXISTS (SELECT 1 FROM history newer
+                        WHERE newer.source=h.source AND newer.work_id=h.work_id AND newer.updated_at>h.updated_at)
+            AND h.rowid=(SELECT MAX(t.rowid) FROM history t
+                         WHERE t.source=h.source AND t.work_id=h.work_id AND t.updated_at=h.updated_at)` : '';
+          const sql = `
+            SELECT h.*, COALESCE(h.chapter_title,c.title) AS resolved_chapter_title, c.node_type, c.duration, c.read_state,
+                   w.title AS work_title, w.cover AS work_cover, w.media_kind AS work_media_kind,
+                   w.category AS work_category, w.metadata_json AS work_metadata_json
+            ${from}${latest} ORDER BY h.updated_at DESC${uniqueWorks ? ', h.source, h.work_id' : ''} LIMIT ? OFFSET ?
+          `;
           const rows=db.db.prepare(sql).all(...(resume?[source!,workId!]:categories??[]),limit,offset) as unknown as Row[];
           const sid=sessions.id(request);
           return {items:rows.map(row=>{const wMeta=row.work_metadata_json?JSON.parse(String(row.work_metadata_json)) as Row:{};const presented=catalog&&row.work_title?catalog.presentWork({source:row.source,workId:row.work_id,cover:row.work_cover,coverAvailable:wMeta.coverAvailable,presentation:wMeta.presentation},sid):{};return {source:row.source,workId:row.work_id,workTitle:row.work_title??null,mediaKind:row.work_media_kind??null,category:row.work_category??null,coverAuthorization:(presented as Row).coverAuthorization,chapterId:row.chapter_id??null,chapterTitle:row.resolved_chapter_title??null,nodeType:row.node_type??null,page:row.page??null,pageCount:row.page_count??null,position:row.position??null,duration:row.duration??null,readState:row.read_state??null,updatedAt:row.updated_at};}),page:{limit,nextCursor:nextCursor(offset,rows.length,limit)},requestId:request.id};
@@ -581,6 +604,16 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
         });
         router.get('/downloads', async (request) => {
           const {limit, offset} = pageArgs(request);
+          if (queryObject(request).view === 'summary') {
+            // Navigation needs a task count, while the library filters by work and source.
+            // Avoid authorizing covers or hydrating chapter records for either consumer.
+            const rows = db.db.prepare(`
+              SELECT source, work_id AS workId, MAX(status='completed') AS completed,
+                     SUM(status NOT IN ('completed','cancelled')) AS pending
+              FROM download_tasks GROUP BY source, work_id ORDER BY source, work_id LIMIT ? OFFSET ?
+            `).all(limit, offset);
+            return { items: rows, page: { limit, nextCursor: nextCursor(offset, rows.length, limit) }, requestId: request.id };
+          }
           const rows = db.db.prepare(`SELECT t.*, w.media_kind, w.title AS work_title, w.cover, w.metadata_json,
               c.title AS chapter_title, c.sort AS chapter_sort,
               COALESCE(h.updated_at,c.progress_updated_at) AS last_read_at
@@ -713,7 +746,19 @@ export function buildApp(db = new AppDatabase(), media = new MediaProxy(), optio
           for (const row of rows) merged[String(row.key)] = JSON.parse(String(row.value_json));
           return merged;
         };
-        router.get('/settings', async (request) => { const versionRow = db.db.prepare("SELECT value_json FROM app_settings WHERE key='__version'").get() as Row | undefined; return { settings: readMergedSettings(), version: versionRow ? Number(JSON.parse(String(versionRow.value_json))) : 0, requestId: request.id }; });
+        router.get('/settings', async (request) => {
+          // Capture the cursor before the initial snapshot. Concurrent writes can then be replayed over SSE.
+          const head = db.db.prepare(`
+            SELECT (SELECT value_json FROM app_settings WHERE key='__version') AS version,
+                   COALESCE((SELECT MAX(sequence) FROM domain_events), 0) AS sequence
+          `).get()!;
+          return {
+            settings: readMergedSettings(),
+            version: head.version == null ? 0 : Number(JSON.parse(String(head.version))),
+            eventSequence: Number(head.sequence),
+            requestId: request.id,
+          };
+        });
         router.patch('/settings', async (request, reply) => { const body = bodyObject(request.body); const supplied = body.settings === undefined ? Object.fromEntries(Object.entries(body).filter(([key]) => !['requestKey', 'version'].includes(key))) : body.settings; if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied) || Object.keys(supplied as Row).length > 128)
             throw bad('settings is invalid'); jsonValue(supplied, 'settings', 256000); const suppliedSettings = supplied as Row;if(Array.isArray(suppliedSettings.blockedAuthors)){const previous=readSetting('blockedAuthorWorks'),links={...(previous&&typeof previous==='object'?previous as Row:{}),...(suppliedSettings.blockedAuthorWorks&&typeof suppliedSettings.blockedAuthorWorks==='object'?suppliedSettings.blockedAuthorWorks as Row:{})};for(const author of suppliedSettings.blockedAuthors){if(typeof author!=='string')continue;const known=db.db.prepare('SELECT * FROM works').all().map(row=>mapWork(row as Row)).filter(work=>isWorkBlocked(work,{blockedAuthors:[author]})).map(work=>String(work.source)+':'+String(work.workId));links[author]=[...new Set([...(Array.isArray(links[author])?links[author] as string[]:[]),...known])];}suppliedSettings.blockedAuthorWorks=links;}try{validatePreferences(suppliedSettings);}catch{throw bad('settings is invalid');}for(const key of ['homeSourceOrder','homeHiddenSources']){const value=suppliedSettings[key];if(value!==undefined&&(!Array.isArray(value)||value.length>1000||value.some(item=>typeof item!=='string'||!item.trim()||item.length>256||CONTROL.test(item))||new Set(value).size!==value.length))throw bad(key+' is invalid');}for(const key of ['siteConcurrency','taskConcurrency','pageConcurrency'])if(suppliedSettings[key]!==undefined)integer(suppliedSettings[key],key,1,16);if(suppliedSettings.subscriptionIntervalMs!==undefined)integer(suppliedSettings.subscriptionIntervalMs,'subscriptionIntervalMs',60000,86400000);if(suppliedSettings.language!==undefined&&!['','zh-Hans','zh-Hant','en','ja','ko','es','ru','ar'].includes(String(suppliedSettings.language)))throw bad('language is invalid');if(suppliedSettings.novelSpeechRate!==undefined&&(typeof suppliedSettings.novelSpeechRate!=='number'||!Number.isFinite(suppliedSettings.novelSpeechRate)||suppliedSettings.novelSpeechRate<0.5||suppliedSettings.novelSpeechRate>2))throw bad('novelSpeechRate is invalid');for(const key of ['blockedAuthors','blockedWorks'])if(suppliedSettings[key]!==undefined&&(!Array.isArray(suppliedSettings[key])||(suppliedSettings[key] as unknown[]).length>1000||(suppliedSettings[key] as unknown[]).some(value=>typeof value!=='string'||!value.trim()||value.length>1024||CONTROL.test(value))))throw bad(key+' is invalid');if(suppliedSettings.blockedWords!==undefined&&(!Array.isArray(suppliedSettings.blockedWords)||suppliedSettings.blockedWords.length>1000||suppliedSettings.blockedWords.some(word=>typeof word!=='string'||word.length>256||CONTROL.test(word))))throw bad('blockedWords is invalid');if(Array.isArray(suppliedSettings.blockedWords))for(const word of suppliedSettings.blockedWords){try{parseBlockRule(String(word));}catch{throw bad('blockedWords is invalid');}}for(const key of ['incognito','coverBlur','notificationsEnabled','contentTranslationEnabled','hidePreviews','subscriptionsEnabled'])if(suppliedSettings[key]!==undefined&&typeof suppliedSettings[key]!=='boolean')throw bad(key+' is invalid');if(suppliedSettings.theme!==undefined&&!['light','dark','system'].includes(String(suppliedSettings.theme)))throw bad('theme is invalid'); if (suppliedSettings.ageConfirmed !== undefined && typeof suppliedSettings.ageConfirmed !== 'boolean')
             throw bad('ageConfirmed is invalid'); if(suppliedSettings.appLockEnabled===true && !readSetting('__appLockPin') && !options.authToken && !process.env.AUTH_TOKEN)throw bad('Configure an App Lock PIN or instance credential before enabling App Lock'); if (suppliedSettings.appLockEnabled !== undefined && typeof suppliedSettings.appLockEnabled !== 'boolean')

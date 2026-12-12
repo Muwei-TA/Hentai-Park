@@ -211,7 +211,10 @@ export function installSessions(
         current.locked = true;
       }
     }
-    return { active: true, locked: Boolean(current?.locked), requestId: request.id };
+    // Echo the public identifier already returned by GET /session. A visible tab
+    // can check its lock and detect session rotation in this same round trip.
+    return { active: true, sessionId: current?.publicId ?? '', authenticated: Boolean(current),
+      locked: Boolean(current?.locked), requestId: request.id };
   });
 
   app.get('/api/v1/session', async (request) => ({ ...describe(attached.get(request)), requestId: request.id }));

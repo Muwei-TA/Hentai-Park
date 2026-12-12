@@ -17,7 +17,7 @@
 | POST | `/api/v1/session/lock` | 锁定当前会话（返回 `423 APP_LOCKED` 保护业务接口，不销毁会话 Cookie） |
 | POST | `/api/v1/session/unlock` | 使用独立应用锁 PIN 或实例凭据解除锁定 |
 | POST | `/api/v1/session/app-lock-pin` | 用 `{pin, currentPin?}` 设置独立应用锁 PIN，更新或清除已有 PIN 时验证当前凭据，返回 `{configured, requestId}` |
-| POST | `/api/v1/session/activity` | 记录当前标签页的实际用户活动，用于应用锁闲置计时 |
+| POST | `/api/v1/session/activity` | 用 `{tabId, visible}` 报告可见性，返回 `{active, sessionId, authenticated, locked, requestId}`。公开会话标识只用于检测轮换 |
 
 单用户实例不携带用户、租户或角色字段。认证使用 HttpOnly、Secure、SameSite Cookie；URL 不包含 Token、Cookie 或私有验证参数。
 
@@ -67,11 +67,11 @@
 | --- | --- | --- |
 | POST | `/api/v1/media/tokens` | 创建滑动续期（最长 2 小时）的不透明媒体授权 |
 | GET/HEAD | `/api/v1/media/direct/:authorizationId` | 1-RTT 会话绑定图片直取，支持内存/磁盘缓存与 `ETag` / `304 Not Modified` |
-| GET/HEAD | `/api/v1/media/:token` | 代理媒体、Range、206、HEAD 和 HLS 资源（上游 `401/403/410` 时自动透明重签刷新） |
+| GET/HEAD | `/api/v1/media/:token` | 代理媒体、Range、206、HEAD 和 HLS 资源。上游 `401/403/410` 且资源支持刷新时可重新解析一次 |
 
 签发时校验 HTTPS、无凭据/端口、声明域名和 DNS 公网地址。授权只保存在 API 进程内存，过期或撤销返回 404。HLS 清单、分片和密钥沿用同一授权链，不向客户端暴露原始签名 URL。
 
-阅读器、封面及反搜相关图片返回 `{source, resourceKey, authorizationId}`。前端把这三个字段提交给 `/media/tokens`，得到 `{token, expiresAt, requestId}`；客户端填写的上游 `url`、`domains` 不是授权依据。服务端根据 `authorizationId` 重新取得当前资源，并校验来源、稳定资源身份、会话和当前插件权限。媒体 URL 仅使用不透明 token；HLS 子资源的 `resource` 参数也是授权链内的不透明 ID，不是上游地址。代理使用 DNS 钉扎、声明域校验、拒绝重定向及短期私有缓存策略。
+阅读器、封面及反搜相关图片返回 `{source, resourceKey, authorizationId, directUrl?}`。支持图片直取时，封面和页面缩略图可以使用响应中的同源 `/api/v1/media/direct/…` 路径，同一拼图的不同裁切区域共享授权。旧服务器未提供直取路径时，前端向 `/media/tokens` 提交前三个字段，得到 `{token, expiresAt, requestId}`。客户端填写的上游 `url`、`domains` 不能用于授权。服务端根据 `authorizationId` 重新取得当前资源，并校验来源、稳定资源身份、会话和当前插件权限。媒体 URL 仅使用不透明 token；HLS 子资源的 `resource` 参数也是授权链内的不透明 ID，不是上游地址。代理使用 DNS 钉扎、声明域校验、拒绝重定向及短期私有缓存策略。
 
 插件当次 `videos().headers` 中经 manifest `media.requestHeaders` 声明的 `playback-origin` 专用头，绑定该次返回节点的独立内存 `mediaContext`。该内部上下文不下发网页、不写数据库、checkpoint、备份或普通日志，也不以来源加 URL 的全局槽位共享凭据。API 的授权闭包和 worker 持有各自上下文，HLS 主/子清单、分片、MAP 与密钥仅在与初始媒体相同 origin 时继承专用头，跨 origin 不传；新播放或刷新返回新上下文，不能覆盖并发播放的凭据。未声明头被过滤，未声明域仍然拒绝，即使 URL 出现在插件结果中也不扩大域权限；停用来源、释放宿主或上下文过期后撤销该授权。无专用头的字符串图片页不需要额外上下文授权，仍受相同域名和公网边界约束。
 
@@ -91,6 +91,7 @@
 | GET | `/api/v1/maintenance/storage` | 服务端数据库、已完成下载和自动备份占用统计 |
 | POST | `/api/v1/maintenance/delete-read-downloads` | 将已读章节的服务端下载加入删除队列 |
 | GET | `/api/v1/history` | 历史和继续阅读列表 |
+| GET | `/api/v1/history?view=library` | 按 `source, workId` 排序分页，返回 `{source, workId, updatedAt, readState}`。取最近时间，全部历史关联章节为已读时返回 `read`，否则返回 `unread`。保留分类范围，与 `resume=true` 和 `uniqueWorks=true` 互斥 |
 | DELETE | `/api/v1/history` | 携带 `requestKey`，可按 `scopeKeys` 删除所选记录，或用 `scope: {source?, categories?}` 清空指定范围 |
 | PATCH | `/api/v1/history/:source/:workId/:chapterId` | 写入漫画页码、视频/音声时间点和有效进度 |
 | POST | `/api/v1/history` | 写入作品级历史；`chapterId` 可为空，仍须提供 `requestKey` |
@@ -110,6 +111,7 @@
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/v1/downloads` | 任务列表、进度、错误和分页。作品卡片可带会话授权的封面；章节的 `lastReadAt`、`chapterSort` 用于在可读下载中定位续读入口。 |
+| GET | `/api/v1/downloads?view=summary` | 按 `source, workId` 排序分页，返回 `{source, workId, completed, pending}`。至少一项完成时 `completed` 为 1，否则为 0。`pending` 统计状态不为 `completed` 或 `cancelled` 的任务数 |
 | POST | `/api/v1/downloads` | 创建任务；body `{source, workId, chapterId, variant?, requestKey}` |
 | POST | `/api/v1/downloads/:id/pause` | 暂停等待中或下载中的任务 |
 | POST | `/api/v1/downloads/:id/resume` | 恢复暂停任务 |
@@ -145,7 +147,7 @@ SSE 帧的 `id` 是全局 `sequence`，`event` 是事件类型，`data` 包含�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/settings` | 外观、语言、网络、过滤、下载、通知和隐私设置 |
+| GET | `/api/v1/settings` | 返回 `{settings, version, eventSequence, requestId}`。`version` 校验设置写入，`eventSequence` 是快照读取前的 SSE 全局序号，允许为 0。旧版未提供时执行一次完整同步 |
 | PATCH | `/api/v1/settings` | 版本校验的设置写入；冲突返回 `CONFLICT` |
 | POST | `/api/v1/backup/export` | 按用户选择导出数据库、站点设置和下载元数据 |
 | POST | `/api/v1/backup/import/preview` | 只读预览真实合并结果及分区冲突计数 |
@@ -188,6 +190,8 @@ webVideo-only Reader 或原生明确返回 UNSUPPORTED 的双能力 Reader 可�
 
 ### 来源目录与榜单查询
 
+相同站点、插件版本及路径、入口、筛选、每页数量和游标的并发推荐读取共享一次目录请求。单个调用方取消只结束自身等待，最后一个调用方取消才中止上游请求。账户或站点撤销会中断关联请求。接口仍为每个响应分别应用屏蔽规则和媒体授权。
+
 `GET /api/v1/works?source=...&feed=...&filters=...` 按真实插件 feed 分页，filters 为 JSON 对象，普通键传给 feed 的 options，通用范围/排序放在 common；游标绑定来源、插件版本、feed、条件和页大小。不能混用 SQL 全站缓存、其他 feed 或搜索结果。缺省 feed 使用 manifest.defaultFeed；全局无 source 的作品列表保留 category/order 缓存查询。有 feed/filters 时必须指定 source。
 
 `POST /api/v1/sources/:key/filter-options` 是同会话/CSRF 的只读声明查询，body 为 `{scope:'feed'|'search',feed?,filter,keyword?,values?}`；只允许 manifest 声明 dynamic 的选项，通过独立受限 runner RPC 调用同一 Park 运行时。返回 `{items:[{value,label,color?}],requestId}`。取消向下传播；有界短期缓存按完整语义区分，未声明/超量/坏响应明确失败，不写业务事件。
@@ -222,7 +226,7 @@ legacy参数仅在source-runtime单一适配器转换：metadataDetail接收(id,
 - GET/PATCH /sources/:key/settings 为实际Host设置，PATCH带settings、version、requestKey。GET /sources/:key/account、POST logout/managed；managed必须confirmed。网页登录使用login-browser及source-logins下的frame/control/complete/DELETE，只导入声明的Cookie和localStorage键。
 - GET /works/:source/:workId/content、comments、related、thumbnails、magnets、interaction、media-choices/:chapterId、navigation/:chapterId 消费公开详情。原站互动POST必须confirmed，应用收藏保持独立。
 - channels下的normalize、targets、saved、posts与独立albums分别提供；posts/:source/:workId不假定普通detail存在。游戏、酒馆与live-chat使用各自受控服务，不把秘密描述符交给浏览器。
-- POST /media/:token/renew按服务器资源身份重新解析并续期，返回token/expiresAt/changed。源写入、锁定和注销撤销旧授权与在途请求；HLS只能读取注册子资源。
+- `POST /media/:token/renew` 校验并延长当前会话的有效授权，返回 `token`、`expiresAt` 和 `changed`。续期本身不重新抓取播放地址，也不要求重新加载收藏或下载。撤销或过期后需要重新授权，HLS 只允许读取已注册的子资源。
 - GET /offline/:taskId及其files/:id仅从已完成本地任务读取，支持HEAD/Range，源停用或断网不重新解析来源。data-transfer支持CBZ导入、CBZ/PDF导出，恢复图像transform后才生成PDF。
 - POST /recordings需source/workId/chapterId、confirmed、durationSeconds(1..3600)、maxBytes(1MiB..2GiB)、requestKey。POST /recordings/:id/stop保留已提交分片并结束；普通直播下载仍拒绝。
 - categories 提供名称 CRUD、排序和版本。DELETE history 按指定记录、时间、站点与分区范围或全部历史清理。library/works 读取缓存。POST library/check-updates 检查收藏目录变化，请求体可传收藏分类 ID `category`，仅检查该分类中的收藏。省略时检查全部收藏。recent 使用 contentUpdatedAt。
