@@ -23,7 +23,7 @@ type MediaCandidate={url:string;format?:string;hls?:InlineHls;mediaContext?:stri
 export interface CatalogHost {
   registry: { list(): Array<{ source: string; manifest: PluginManifest; enabled: boolean; packagePath: string }>; get(source: string): { manifest: PluginManifest; enabled: boolean; packagePath: string } | undefined };
   invoke(manifest: PluginManifest, path: string, method: string, params?: unknown, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<unknown>;
-  fetchResource?(source: string, url: string, options?: {signal?: AbortSignal; range?: string; method?: 'GET'|'HEAD'; mediaContext?:string;image?:boolean}): Promise<Response>;
+  fetchResource?(source: string, url: string, options?: {signal?: AbortSignal; range?: string; method?: 'GET'|'HEAD'; mediaContext?:string;image?:boolean;retryConnection?:boolean}): Promise<Response>;
   mediaContext?(source:string,row:unknown):string|undefined;
   importPrivateState?(source: string, payload: unknown, options?: {includeAccounts?: boolean; includeCookies?: boolean}): Promise<void>;
   getSettings?(source:string):Promise<{settings:Record<string,unknown>;version:number;updatedAt?:string}>;
@@ -60,6 +60,7 @@ export class SourceCatalog {
   private readonly covers=new Map<string,{url:string;expires:number}>();
   private readonly voiceCursors=new Map<string,{source:string;workId:string;directoryId:string;page:number;offset:number;upstream?:string;pending:Row[];hasNext:boolean;expires:number;limit:number;artifact:string;result?:Record<string,unknown>}>();
   private readonly requests=new SharedRequests<Row>();
+  private readonly directTokens = new SharedRequests<string>();
   private readonly reverseCursors = new Map<string,{source:string;sessionId:string;artifact:string;pending:Row[];continuation?:unknown;expires:number;result?:{items:Row[];page:{limit:number;nextCursor:string|null};sources:Row[]}}>();
   private readonly restoringPrivate = new Map<string,Promise<void>>();
   private readonly coverAuthorizations = new Map<string, string>();
@@ -234,12 +235,25 @@ export class SourceCatalog {
     return { source,resourceKey,authorizationId,...(image?{directUrl:'/api/v1/media/direct/'+authorizationId}:{}) };
   }
   async resolveDirectImageToken(authorizationId:string,sessionId:string,issueGrant:(grant:Omit<MediaGrant,'expiresAt'|'resources'>)=>Promise<{token:string;expiresAt:number}>,signal?:AbortSignal):Promise<string>{
+    signal?.throwIfAborted();
     const entry=this.authorizations.get(authorizationId);if(!entry||!entry.image||entry.sessionId!==sessionId||entry.expires<=Date.now())throw fail('NOT_FOUND',404);
-    if(entry.cachedToken&&entry.cachedTokenExpires&&entry.cachedTokenExpires>Date.now()+5_000)return entry.cachedToken;
-    const grant=await this.authorize(entry.source,entry.resourceKey,authorizationId,sessionId,signal);
-    const issued=await issueGrant(grant);
-    entry.cachedToken=issued.token;entry.cachedTokenExpires=issued.expiresAt;
-    return issued.token;
+    if (entry.cachedToken && entry.cachedTokenExpires && entry.cachedTokenExpires > Date.now() + 5_000) {
+      if (this.registered(entry.source).packagePath !== entry.artifact) throw fail('CONFIG', 409);
+      return entry.cachedToken;
+    }
+    // Concurrent <img> elements for this authorization must not resolve the same
+    // page twice. Every caller has already passed the session check above.
+    return this.directTokens.run(authorizationId, async active => {
+      active.throwIfAborted();
+      const grant = await this.authorize(entry.source, entry.resourceKey, authorizationId, sessionId, active);
+      active.throwIfAborted();
+      const issued = await issueGrant(grant);
+      active.throwIfAborted();
+      if (this.authorizations.get(authorizationId) !== entry || entry.expires <= Date.now()) throw fail('CANCELLED', 499);
+      entry.cachedToken = issued.token;
+      entry.cachedTokenExpires = issued.expiresAt;
+      return issued.token;
+    }, signal);
   }
   async authorize(source:string,resourceKey:string,authorizationId:string,sessionId:string,signal?:AbortSignal):Promise<Omit<MediaGrant,'expiresAt'|'resources'>>{
     const entry=this.authorizations.get(authorizationId);if(!entry||entry.source!==source||entry.resourceKey!==resourceKey||entry.sessionId!==sessionId||entry.expires<=Date.now())throw fail('NOT_FOUND',404);if(this.registered(source).packagePath!==entry.artifact)throw fail('CONFIG',409);
@@ -247,8 +261,60 @@ export class SourceCatalog {
     const url=typeof refreshed==='string'?refreshed:refreshed.url,hls=typeof refreshed==='string'?entry.hls:refreshed.hls,mediaContext=typeof refreshed==='string'?entry.mediaContext:refreshed.mediaContext;
     const data=/^data:(image\/(?:png|jpeg|gif|webp)|text\/vtt);base64,([A-Za-z0-9+/]+={0,2})$/.exec(url);
     let chosen:MediaCandidate|undefined;
-    const fetchResource=this.host.fetchResource?async(target:string,options:{signal?:AbortSignal;range?:string;method?:'GET'|'HEAD'})=>{if(this.registered(source).packagePath!==entry.artifact)throw fail('CONFIG',409);const initial=target===url,candidates=initial&&entry.candidates?.length?(chosen?[chosen,...entry.candidates.filter(c=>c!==chosen)]:entry.candidates):[{url:target,mediaContext:chosen?.mediaContext??mediaContext}];let last:unknown;for(const candidate of candidates){try{const response=await this.host.fetchResource!(source,candidate.url,{...options,mediaContext:candidate.mediaContext,image:entry.image});if(!response.ok&&response.status!==416){await response.body?.cancel();last=response.status===404||response.status===410?fail('NOT_FOUND',404):fail(response.status===401||response.status===403?'AUTH':'NETWORK');continue;}if(initial)chosen=candidate;if(candidate.format==='hls'){const headers=new Headers(response.headers);headers.set('content-type','application/vnd.apple.mpegurl');const result=new Response(response.body,{status:response.status,headers});Object.defineProperty(result,'url',{value:response.url||candidate.url});return result;}return response;}catch(error){if(options.signal?.aborted)throw error;last=error;}}throw last??fail('NETWORK');}:undefined;
-    return {source,resourceKey,url,hls,playlist:entry.playlist,attachment:entry.attachment,image:entry.image,imageDecrypt:entry.image?this.manifest(source).imageDecrypt:undefined,inlineImage:data&&data[1]!=='text/vtt'?{mime:data[1]!,bytes:Buffer.from(data[2]!,'base64')}:undefined,inlineCaption:data?.[1]==='text/vtt'?Buffer.from(data[2]!,'base64').toString('utf8'):undefined,domains:entry.domains,scope:entry.scope??this.manifest(source).media?.scope,sessionId,resolve:active=>this.authorize(source,resourceKey,authorizationId,sessionId,active),fetchResource};
+    let canonicalUrl: string | undefined;
+    const fetchResource: MediaGrant['fetchResource'] = this.host.fetchResource ? async (target, options) => {
+      if (this.registered(source).packagePath !== entry.artifact) throw fail('CONFIG', 409);
+      const initial = target === url || target === (canonicalUrl ??= new URL(url).href);
+      const candidates: MediaCandidate[] = initial && entry.candidates?.length
+        ? (chosen ? [chosen, ...entry.candidates.filter(c => c !== chosen)] : entry.candidates)
+        : [{ url: target, mediaContext: chosen?.mediaContext ?? mediaContext }];
+      // Mirrors, playlist segments and browser fallbacks already own their recovery.
+      const singleRoute = initial && candidates.length === 1;
+      let last: unknown;
+      for (const candidate of candidates) {
+        options.signal?.throwIfAborted();
+        try {
+          const response = await this.host.fetchResource!(source, candidate.url, {
+            ...options, mediaContext: candidate.mediaContext, image: entry.image,
+            retryConnection: singleRoute && !entry.playlist && options.retryConnection,
+          });
+          if (!response.ok && response.status !== 416) {
+            // Let the proxy refresh the original, session-bound grant once. Do not
+            // collapse these responses into a generic 502 before it sees them.
+            if (singleRoute && entry.refresh && [401, 403, 410].includes(response.status) &&
+                response.headers.get('cf-mitigated') !== 'challenge') return response;
+            await response.body?.cancel();
+            last = response.status === 404 || response.status === 410
+              ? fail('NOT_FOUND', 404)
+              : fail(response.status === 401 || response.status === 403 ? 'AUTH' : 'NETWORK');
+            continue;
+          }
+          if (initial) chosen = candidate;
+          if (candidate.format === 'hls') {
+            const headers = new Headers(response.headers);
+            headers.set('content-type', 'application/vnd.apple.mpegurl');
+            const result = new Response(response.body, { status: response.status, headers });
+            Object.defineProperty(result, 'url', { value: response.url || candidate.url });
+            return result;
+          }
+          return response;
+        } catch (error) {
+          if (options.signal?.aborted) throw error;
+          last = error;
+        }
+      }
+      throw last ?? fail('NETWORK');
+    } : undefined;
+    const scope = entry.scope ?? this.manifest(source).media?.scope;
+    return {
+      source, resourceKey, url, hls, sessionId, scope, fetchResource,
+      playlist: entry.playlist, attachment: entry.attachment, image: entry.image, domains: entry.domains,
+      imageDecrypt: entry.image ? this.manifest(source).imageDecrypt : undefined,
+      imageCacheScope: entry.image ? JSON.stringify([entry.artifact, scope, mediaContext]) : undefined,
+      inlineImage: data && data[1] !== 'text/vtt' ? { mime: data[1]!, bytes: Buffer.from(data[2]!, 'base64') } : undefined,
+      inlineCaption: data?.[1] === 'text/vtt' ? Buffer.from(data[2]!, 'base64').toString('utf8') : undefined,
+      resolve: entry.refresh ? active => this.authorize(source, resourceKey, authorizationId, sessionId, active) : undefined,
+    };
   }
   revokeSession(sessionId: string) {this.webPlayers?.revoke(sessionId);void this.albumResources.closeSession(sessionId).catch(()=>{});for(const [key,value]of this.channelPostsCache)if(key.startsWith(JSON.stringify([sessionId]).slice(0,-1)+','))this.channelPostsCache.delete(key);for(const [key,value]of this.reverseCursors)if(value.sessionId===sessionId)this.reverseCursors.delete(key); for (const [key,value] of this.authorizations) if (value.sessionId === sessionId) this.forgetAuthorization(key); }
   async close(){for(const controller of this.sourceControllers.values())controller.abort();await this.albumResources.close();}
@@ -295,7 +361,40 @@ export class SourceCatalog {
     const resolvedUrl=text(item.url,'url',8192);
     const detectedFormat=typeof item.format==='string'?item.format:/\.m3u8(?:\?|$)/i.test(resolvedUrl)?'hls':'mp4';
     const authorization=this.authorization(source,resourceKey,resolvedUrl,sessionId,refresh,item.hls as InlineHls|undefined,false,this.host.mediaContext?.(source,item),undefined,detectedFormat==='hls');const entry=this.authorizations.get(authorization.authorizationId)!;entry.candidates=candidates(raw);
-    const inlineChoices=Array.isArray(raw)?raw.map((val,idx)=>{const opt=object(val),optUrl=contentUrl(opt.url),optFmt=typeof opt.format==='string'?opt.format:/\.m3u8(?:\?|$)/i.test(optUrl)?'hls':'mp4',choiceKey=`${resourceKey}:inline:${idx}`;const optAuth=this.authorization(source,choiceKey,optUrl,sessionId,refresh,opt.hls as InlineHls|undefined,false,this.host.mediaContext?.(source,opt),undefined,optFmt==='hls');return {id:String(idx),label:typeof opt.label==='string'&&opt.label?opt.label:opt.quality?`${opt.quality}p`:`线路 ${idx+1}`,quality:typeof opt.quality==='number'?opt.quality:undefined,format:optFmt,preferred:opt.preferred===true,mirrors:1,mediaAuthorization:optAuth};}):[];
+    // Explicit choices must refresh the selected route, even if the source
+    // changes its preferred route or reorders items while the player is open.
+    const format = (row: Row) => typeof row.format === 'string'
+      ? row.format
+      : /\.m3u8(?:\?|$)/i.test(contentUrl(row.url)) ? 'hls' : 'mp4';
+    const routeKey = (row: Row) => JSON.stringify([row.label, row.quality, format(row)]);
+    const counts = new Map<string, number>();
+    const inlineChoices = Array.isArray(raw) ? raw.map((value, index) => {
+      const option = object(value);
+      const key = routeKey(option);
+      const ordinal = counts.get(key) ?? 0;
+      counts.set(key, ordinal + 1);
+      const refreshOption = async (active?: AbortSignal) => {
+        const updated = await this.invoke(source, 'videos', identity, active);
+        if (!Array.isArray(updated) || updated.length > 100) throw fail('PARSE');
+        const selected = updated.map(object).filter(row => routeKey(row) === key)[ordinal];
+        if (!selected) throw fail('NOT_FOUND', 404);
+        return {
+          url: contentUrl(selected.url), hls: selected.hls as InlineHls | undefined,
+          mediaContext: this.host.mediaContext?.(source, selected),
+        };
+      };
+      const optionFormat = format(option);
+      const choice = this.authorization(
+        source, `${resourceKey}:inline:${index}`, contentUrl(option.url), sessionId, refreshOption,
+        option.hls as InlineHls | undefined, false, this.host.mediaContext?.(source, option), undefined, optionFormat === 'hls',
+      );
+      return {
+        id: String(index),
+        label: typeof option.label === 'string' && option.label ? option.label : option.quality ? `${option.quality}p` : `线路 ${index + 1}`,
+        quality: typeof option.quality === 'number' ? option.quality : undefined, format: optionFormat,
+        preferred: option.preferred === true, mirrors: 1, mediaAuthorization: choice,
+      };
+    }) : [];
     return {mediaAuthorization:authorization,format:detectedFormat,mediaChoices:inlineChoices};
   }
   async articleMedia(source:string,workId:string,mediaId:string,sessionId:string,signal?:AbortSignal){

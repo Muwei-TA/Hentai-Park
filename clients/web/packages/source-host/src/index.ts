@@ -206,6 +206,10 @@ export function isPrivateAddress(address: string, permitFakeIp = allowFakeIpRang
   return false;
 }
 
+// Keep temporary resolver failures distinct from permanent DNS errors, without
+// exposing resolver details in plugin diagnostics.
+class TemporaryDnsError extends HostError {}
+
 export async function validateNetworkUrl(
   raw: string,
   domains: string[] | undefined,
@@ -254,8 +258,9 @@ export async function validateNetworkUrl(
   let addresses;
   try {
     addresses = await lookup(target.hostname, { all: true });
-  } catch {
-    throw new HostError('NETWORK', 'host resolution failed', {
+  } catch (error) {
+    const Failure = (error as NodeJS.ErrnoException)?.code === 'EAI_AGAIN' ? TemporaryDnsError : HostError;
+    throw new Failure('NETWORK', 'host resolution failed', {
       reason: 'DNS',
       transport: 'native',
       host: target.hostname,
@@ -346,6 +351,10 @@ async function pinnedRequest(
           }
           const status = response.statusCode ?? 502;
           try {
+            if (req.method?.toUpperCase() === 'HEAD' || [204, 205, 304].includes(status)) {
+              done(new Response(null, { status, headers }));
+              return;
+            }
             let body: Buffer<ArrayBufferLike> = Buffer.concat(chunks);
             const encoding = headers.get('content-encoding')?.toLowerCase();
             const options = { maxOutputLength: maxResponseBytes };
@@ -356,7 +365,7 @@ async function pinnedRequest(
               headers.delete('content-encoding');
               headers.delete('content-length');
             }
-            done(new Response(req.method === 'HEAD' || [204, 205, 304].includes(status) ? null : new Uint8Array(body), { status, headers }));
+            done(new Response(new Uint8Array(body), { status, headers }));
           } catch (error) {
             reject(error);
           }
@@ -369,23 +378,47 @@ async function pinnedRequest(
   });
 }
 
+interface ResourceOptions {
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+  method?: 'GET' | 'HEAD';
+  followRedirects?: false;
+  allowPort?: boolean;
+  timeoutMs?: number;
+  /** Only single-route, read-only media requests have this recovery budget. */
+  retryConnection?: boolean;
+}
+
 export async function fetchPinnedResource(
   url: string,
   domains: string[] | undefined,
-  options: {
-    signal?: AbortSignal;
-    headers?: Record<string, string>;
-    method?: 'GET' | 'HEAD';
-    followRedirects?: false;
-    allowPort?: boolean;
-    timeoutMs?: number;
-  } = {},
+  options: ResourceOptions = {},
 ): Promise<Response> {
+  if (!options.retryConnection || !['GET', 'HEAD'].includes(options.method ?? 'GET')) return openResource(url, domains, options);
+  // Retry at most once for the entire redirect chain, before handing any bytes
+  // to the player. A fresh attempt runs every DNS and redirect check again.
+  const deadline = performance.now() + clampTimeout(options.timeoutMs, 30000);
+  const backoff = 150;
+  try {
+    const response = await openResource(url, domains, options);
+    if (response.headers.get('cf-mitigated') === 'challenge' ||
+        !retryableStatus(response.status, response.headers.get('retry-after'), backoff) ||
+        performance.now() + backoff >= deadline) return response;
+    await response.body?.cancel().catch(() => {});
+  } catch (error) {
+    if (options.signal?.aborted || !isTransientConnection(error) || performance.now() + backoff >= deadline) throw error;
+  }
+  await delayWithSignal(backoff, options.signal);
+  return openResource(url, domains, options);
+}
+
+async function openResource(url: string, domains: string[] | undefined, options: ResourceOptions): Promise<Response> {
   let raw = url;
   let headers = withDefaultUserAgent(options.headers);
   const timeoutMs = clampTimeout(options.timeoutMs, 30000);
 
   for (let hop = 0; ; hop++) {
+    options.signal?.throwIfAborted();
     const { target, addresses } = await validateNetworkUrl(raw, domains, dns.lookup, options.allowPort === true);
     const proxyRemote = addresses[0]?.address === 'proxy-remote';
     const response = await new Promise<Response>((done, reject) => {
@@ -447,6 +480,28 @@ export async function fetchPinnedResource(
   }
 }
 
+function retryableStatus(status: number, retryAfter: string | null | undefined, backoff: number): boolean {
+  if (![408, 500, 502, 503, 504].includes(status)) return false;
+  if (!retryAfter) return true;
+  // Never shorten a server cooldown or hold a user request beyond its normal backoff.
+  const wait = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
+  return wait <= backoff;
+}
+
+function isTransientConnection(error: unknown): boolean {
+  if (error instanceof TemporaryDnsError) return true;
+  const failure = toPluginError(error);
+  return failure.retryable === true && failure.code === 'NETWORK' &&
+    ['CONNECTION', 'TLS_HANDSHAKE_TERMINATED'].includes(failure.details?.reason ?? '');
+}
+
+function nativeChallenge(response: NetworkResponse, type: NetworkRequest['responseType']) {
+  // Avoid decoding a successful binary response solely to inspect error pages.
+  if (![403, 429, 503].includes(response.status)) return;
+  const body = type === 'base64' ? Buffer.from(response.body, 'base64').toString('utf8') : response.body;
+  return responseChallenge({ ...response, body }, true);
+}
+
 function isSafeRetryableRead(req: NetworkRequest): boolean {
   const method = (req.method ?? 'GET').toUpperCase();
   if (req.bodyBase64 !== undefined) return false;
@@ -491,19 +546,15 @@ export class NetworkBroker {
       }
       try {
         const res = await this.executeOnce(req);
-        if (canRetry && attempt + 1 < maxAttempts && [408, 502, 503, 504].includes(res.status)) {
+        if (attempt + 1 < maxAttempts && retryableStatus(res.status, res.headers['retry-after'], attempt === 0 ? 300 : 600)) {
+          if (res.headers['cf-mitigated'] === 'challenge' || nativeChallenge(res, req.responseType)) return res;
           continue;
         }
         return res;
       } catch (error) {
         lastError = error;
         if (!canRetry || req.signal?.aborted) throw error;
-        const classified = toPluginError(error);
-        const reason = classified.details?.reason;
-        const transient =
-          (classified.code === 'NETWORK' && ['CONNECTION', 'TLS_HANDSHAKE_TERMINATED'].includes(reason ?? '')) ||
-          classified.code === 'TIMEOUT';
-        if (!transient) throw error;
+        if (!isTransientConnection(error) && toPluginError(error).code !== 'TIMEOUT') throw error;
       }
     }
     throw lastError;
@@ -1020,13 +1071,7 @@ export class SourceHost {
             () => this.persistState(manifest.key),
             undefined, siteRequestHeaders(state.settings),
           ).request(request);
-          const code = responseChallenge(
-            {
-              ...result,
-              body: request.responseType === 'base64' ? Buffer.from(result.body, 'base64').toString('utf8') : result.body,
-            },
-            true,
-          );
+          const code = nativeChallenge(result, request.responseType);
           if (code) {
             if (code === 'CLOUDFLARE' && hostAllowed(new URL(request.url).hostname, manifest.domains)) {
               this.challengeTargets.set(manifest.key, request.url);
@@ -1749,6 +1794,7 @@ export class SourceHost {
       method?: 'GET' | 'HEAD';
       mediaContext?: string;
       image?: boolean;
+      retryConnection?: boolean;
     } = {},
   ): Promise<Response> {
     const r = this.registry.get(source);
@@ -1843,6 +1889,7 @@ export class SourceHost {
         method: options.method,
         headers,
         allowPort: options.image === true,
+        retryConnection: options.retryConnection && !fallback,
       });
       if (!options.image) return response;
       if (!response.ok) {
