@@ -70,6 +70,30 @@ enum InstalledSources {
   }()
 }
 
+/// The summary only uses information returned with the listing. It never loads a detail or a cover.
+struct SiteWorkSummary<Title: View>: View {
+  let work: SiteWork
+  @ViewBuilder let title: () -> Title
+
+  private var byline: String? {
+    if let subtitle = work.subtitle, !subtitle.isEmpty, subtitle != work.title { return subtitle }
+    if let author = work.authors?.first, !author.isEmpty { return author }
+    if let date = work.uploaded, !date.isEmpty { return date }
+    return nil
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      title().font(.body.weight(.medium)).foregroundColor(.primary)
+      if let byline { Text(byline).font(.caption).foregroundColor(.secondary).lineLimit(2) }
+    }
+    .multilineTextAlignment(.leading)
+    .padding(.vertical, 6)
+    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    .contentShape(Rectangle())
+  }
+}
+
 @MainActor struct SourceDirectory: View {
   @EnvironmentObject private var displayOrder: SiteDisplayOrder
   let session: ProgressSession
@@ -82,6 +106,7 @@ enum InstalledSources {
   @State private var managing = false
   @State private var options: InstalledSite?
   @State private var searchOnly = false
+  @State private var siteQuery = ""
   @State private var hidden = Set<String>()
   @State private var failed = false
   @State private var retry = 0
@@ -101,23 +126,44 @@ enum InstalledSources {
       VStack(alignment: .leading) {
         HStack {
           Button(tr("返回"), action: close)
-          Text(tr("全部站点")).font(.headline)
+          Text(tr("全部站点")).font(.system(.title2, design: .serif).weight(.semibold))
           Spacer()
           Button(tr("站点管理")) { managing = true }
         }.padding()
         if failed {
           Button(tr("站点加载失败，请重试")) { retry += 1 }.padding()
         } else if let sites {
-          if sites.isEmpty { Text(tr("暂无内容")).padding() }
-          List(displayOrder.ordered(sites)) { site in
+          let term = siteQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+          let results = term.isEmpty ? sites : sites.filter { site in
+            (site.name ?? "").localizedCaseInsensitiveContains(term) || site.key.localizedCaseInsensitiveContains(term)
+          }
+          HStack {
+            Image(systemName: "magnifyingglass").foregroundColor(.secondary).accessibilityHidden(true)
+            TextField(tr("搜索"), text: $siteQuery).textFieldStyle(.plain)
+            if !siteQuery.isEmpty {
+              Button { siteQuery = "" } label: { Image(systemName: "xmark.circle.fill") }
+                .accessibilityLabel(Text(tr("清空"))).buttonStyle(.plain)
+            }
+          }
+          .padding(.horizontal, 14).frame(minHeight: 44)
+          .background(Color.primary.opacity(0.06), in: Capsule()).padding(.horizontal)
+          if results.isEmpty { Text(tr("暂无内容")).padding() }
+          List(displayOrder.ordered(results)) { site in
             Button {
               searchOnly = false; chosen = site
             } label: {
-              VStack(alignment: .leading) {
-                Text(site.name ?? site.key)
-                if site.unavailable == true { Text(tr("站点加载失败，请重试")).font(.caption) }
-              }
-            }.contextMenu {
+              HStack(spacing: 12) {
+                let option = appleCategoryOptions.first { $0.id == site.category }
+                ParkSymbol(name: option?.symbol ?? "globe")
+                VStack(alignment: .leading, spacing: 4) {
+                  Text(site.name ?? site.key).font(.headline)
+                  if let option { Text(tr(option.label)).font(.caption).foregroundColor(.secondary) }
+                  if site.unavailable == true { Text(tr("站点加载失败，请重试")).font(.caption) }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.forward").font(.caption).foregroundColor(.secondary).accessibilityHidden(true)
+              }.padding(.vertical, 5).contentShape(Rectangle())
+            }.buttonStyle(.plain).contextMenu {
               Button(tr("站点设置")) { options = site }
               if site.search == true { Button(tr("搜索")) { searchOnly = true; chosen = site } }
               Toggle(tr("显示该站点的作品并自动加载"), isOn: Binding(get: { !hidden.contains(site.key) }, set: { value in
@@ -341,8 +387,6 @@ enum InstalledSources {
   @State private var image:CGImage?
   @State private var failed=false
   @State private var attempt=0
-  @State private var zoom:CGFloat=1
-  @GestureState private var pinch:CGFloat=1
   init(session:ProgressSession,library:SourceLibrary,site:String,urls:[URL],start:Int,tr:@escaping(String)->String,close:@escaping()->Void){
     self.session=session;self.library=library;self.site=site;self.urls=urls;self.tr=tr;self.close=close;_index=State(initialValue:start)
   }
@@ -356,17 +400,7 @@ enum InstalledSources {
         Button{move(1)}label:{Image(systemName:"chevron.forward")}.accessibilityLabel(tr("下一页")).disabled(index+1>=urls.count)
       }.padding()
       if let image {
-        GeometryReader { geo in
-          let fit=min(geo.size.width/CGFloat(image.width),geo.size.height/CGFloat(image.height))
-          let scale=max(1,min(6,zoom*pinch))
-          ScrollView([.horizontal,.vertical]){
-            Image(decorative:image,scale:1).resizable()
-              .frame(width:CGFloat(image.width)*fit*scale,height:CGFloat(image.height)*fit*scale)
-              .frame(minWidth:geo.size.width,minHeight:geo.size.height)
-              .simultaneousGesture(MagnificationGesture().updating($pinch){v,s,_ in s=v}.onEnded{zoom=max(1,min(6,zoom*$0))})
-              .onTapGesture(count:2){zoom=zoom>1 ? 1:2}
-          }
-        }
+        MagnifiableImage(image: image, label: tr("图片"), tr: tr)
       } else if failed {
         Text(tr("图片加载失败"));Button(tr("重试")){failed=false;attempt+=1}
       }else{ProgressView()}
@@ -382,7 +416,7 @@ enum InstalledSources {
   }
   private func move(_ off:Int){
     guard urls.indices.contains(index+off) else{return}
-    image=nil;failed=false;zoom=1;index+=off
+    image=nil;failed=false;index+=off
   }
 }
 
@@ -719,9 +753,11 @@ enum SourceResultsMerge {
             }
             let visible=filterVoice ? works.filter{$0.matchesVoiceFilters(form:voiceForm,language:voiceLanguage)}:works
             ForEach(visible) { item in
-              let title = RemoteText(original: item.title, dictionary: nil, session: session, library: library, locale: locale, page: translationPage)
+              let title = SiteWorkSummary(work: item) {
+                RemoteText(original: item.title, dictionary: nil, session: session, library: library, locale: locale, page: translationPage)
+              }
               if (referenceDomain != nil ? site.metadataDetail : site.detail) {
-                Button { selected = item } label: { title }.contextMenu {
+                Button { selected = item } label: { title }.buttonStyle(.plain).contextMenu {
                   if site.category == "shortvideo", site.nativeVideo {
                     Button(tr("短视频模式")) { shortStart = item.id; showShorts = true }
                   }
@@ -1134,6 +1170,54 @@ private enum DetailDestination: Hashable, Identifiable {
       }
   }
 
+  @ViewBuilder private func resumeAction(_ work: LibraryWork) -> some View {
+    if let first = work.chapters.first {
+      let resume = work.chapters.first { $0.id == resumedChapter }
+      let video = work.media == "video"
+      Button {
+        chapter = ChapterKey(source: site.key, workId: work.workId, chapterId: (resume ?? first).id)
+      } label: {
+        Label(tr(video ? "播放" : resume == nil ? "开始阅读" : "继续阅读"),
+              systemImage: video ? "play.fill" : "book.fill")
+          .font(.headline).frame(maxWidth: .infinity, minHeight: 34)
+      }
+      .buttonStyle(.borderedProminent)
+      .disabled(!progressReady)
+      .accessibilityIdentifier("detail-resume")
+      .task(id: progressAttempt) {
+        progressReady = false
+        progressFailed = false
+        do {
+          let saved = try await session.lastReadChapter(source: site.key, work: work.workId)
+          try Task.checkCancellation()
+          resumedChapter = saved
+          progressReady = true
+        } catch { if !Task.isCancelled { progressFailed = true } }
+      }
+      if progressFailed { Button(tr("重试")) { progressAttempt += 1 } }
+    }
+  }
+
+  private func detailHeader(_ detail: SiteWork) -> some View {
+    VStack(alignment: .leading, spacing: 12) {
+      remote(detail.title)
+        .font(.system(.title, design: .serif).weight(.semibold))
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityAddTraits(.isHeader)
+      if let subtitle = detail.subtitle {
+        remote(subtitle).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
+      if let cover {
+        Image(decorative: cover, scale: 1).resizable().scaledToFit()
+          .frame(maxWidth: .infinity, maxHeight: 360)
+          .blur(radius: blurCovers ? 18 : 0).clipped()
+      } else if imageFailed {
+        Button(tr("重试")) { imageAttempt += 1 }
+      }
+      if let work { resumeAction(work) }
+    }
+  }
+
   private var details: some View {
     VStack(alignment: .leading) {
       HStack {
@@ -1144,14 +1228,7 @@ private enum DetailDestination: Hashable, Identifiable {
       if let detail {
         ScrollView {
           VStack(alignment: .leading, spacing: 12) {
-            remote(detail.title).font(.title)
-            if let subtitle = detail.subtitle { remote(subtitle) }
-            if let cover {
-              Image(decorative: cover, scale: 1).resizable().scaledToFit().frame(maxHeight: 360)
-                .blur(radius: blurCovers ? 18 : 0).clipped()
-            } else if imageFailed {
-              Button(tr("重试")) { imageAttempt += 1 }
-            }
+            detailHeader(detail)
             if let description = detail.description { remote(description) }
             if !detail.variants.isEmpty || detail.workCode?.isEmpty == false {
               Text(tr("其他版本")).font(.headline)
@@ -1193,23 +1270,6 @@ private enum DetailDestination: Hashable, Identifiable {
                 blocks: article, tr: tr, select: { selectedBlock = $0 })
             }
             if let work {
-              if let first = work.chapters.first {
-                let resume = work.chapters.first { $0.id == resumedChapter }
-                Button(tr(work.media == "video" ? "播放" : resume == nil ? "开始阅读" : "继续阅读")) {
-                  chapter = ChapterKey(source: site.key, workId: work.workId, chapterId: (resume ?? first).id)
-                }.disabled(!progressReady)
-                .task(id: progressAttempt) {
-                  progressReady = false
-                  progressFailed = false
-                  do {
-                    let saved = try await session.lastReadChapter(source: site.key, work: work.workId)
-                    try Task.checkCancellation()
-                    resumedChapter = saved
-                    progressReady = true
-                  } catch { if !Task.isCancelled { progressFailed = true } }
-                }
-                if progressFailed { Button(tr("重试")) { progressAttempt += 1 } }
-              }
               if work.media == "tavern" {
                 TavernResourceActions(session: session, library: library, site: site.key, item: detail, tr: tr)
                   .id(work.libraryID)
@@ -1313,7 +1373,8 @@ private enum DetailDestination: Hashable, Identifiable {
               DetailEntriesPanel(session: session, library: library, site: site, work: detail, kind: .related,
                 locale: locale, incognito: incognito, tr: tr, select: { relatedWork = $0 })
             }
-          }.frame(maxWidth: .infinity, alignment: .leading).padding()
+          }.frame(maxWidth: 820, alignment: .leading).padding()
+            .frame(maxWidth: .infinity)
         }
         .task(id: "\(site.key)/\(locale)/\(dictionaryRevision)") {
           let result = try? await session.tagDictionary(source: site.key, locale: locale)

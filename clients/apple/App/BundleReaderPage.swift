@@ -135,8 +135,13 @@ import ParkCore
   var body: some View {
     Group {
       if let pixels {
-        let image = Image(decorative: pixels, scale: 1).resizable().scaledToFit().accessibilityLabel(node.name)
-        if let open { Button(action: open) { image } } else { image }
+        if let open {
+          Button(action: open) {
+            Image(decorative: pixels, scale: 1).resizable().scaledToFit().accessibilityLabel(node.name)
+          }.buttonStyle(.plain)
+        } else {
+          MagnifiableImage(image: pixels, label: node.name, tr: tr)
+        }
       }
       else if failed { Button(tr("重试")) { retry += 1 } }
       else { ProgressView() }

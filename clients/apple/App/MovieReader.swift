@@ -75,7 +75,18 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
     let index: Int
     let label: String
   }
+  /// Ephemeral handoff between native lines of the same item. Never written to disk.
+  struct LineHandoff {
+    let key: ChapterKey
+    let offsetMS: Int64?
+    let volume: Float
+    let muted: Bool
+    let speed: Float
+    var playing: Bool
+  }
+
   @Published private(set) var player: AVPlayer?
+  @Published private(set) var buffering = false
   @Published private(set) var web: WebPlayback?
   @Published private(set) var webPaused = true
   @Published private(set) var failed = false
@@ -150,12 +161,12 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
             }
             return lines.firstIndex { $0.label == saved.label }
           } ?? lines.firstIndex(where: { $0.preferred }) ?? 0
-        route = try await session.stream(choices, index: Int32(index))
-        acquired = route
+        // Preserve the selector even when the chosen line fails before a player exists.
         try Task.checkCancellation()
         guard identity == generation else { throw CancellationError() }
         options = lines
         selectedLine = index
+        route = try await session.stream(choices, index: Int32(index))
       } else {
         route = try await session.offlineVideo(key)
       }
@@ -211,6 +222,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
         [weak self] player, _ in
         Task { @MainActor [weak self, weak player] in
           guard let self, let player, self.player === player else { return }
+          self.buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
           if player.timeControlStatus == .paused {
             PlaybackFocus.shared.release(self)
             VoiceRemoteControls.shared.refresh(self)
@@ -281,6 +293,20 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
     return save
   }
 
+  func lineHandoff() -> LineHandoff? {
+    guard let player, let key else { return nil }
+    holdSpeed(false)
+    let time = player.currentTime()
+    let finite = player.currentItem?.duration
+    let position = time.isNumeric && finite?.isNumeric == true && (finite?.seconds ?? 0) > 0
+      ? CMTimeConvertScale(time, timescale: 1000, method: .default).value : nil
+    var speed: Float = 1
+    if #available(iOS 16, macOS 13, *) { speed = player.defaultRate }
+    if player.rate > 0 { speed = player.rate }
+    return LineHandoff(key: key, offsetMS: position, volume: player.volume, muted: player.isMuted,
+                       speed: speed, playing: !failed && player.timeControlStatus != .paused)
+  }
+
   func holdSpeed(_ pressed: Bool) {
     if pressed {
       guard !temporarySpeed, let player, player.timeControlStatus == .playing, player.rate > 0 else { return }
@@ -347,6 +373,7 @@ private final class MoviePlayback: ObservableObject, PlaybackOwner {
     identity = UUID()
     statusObservation?.invalidate()
     statusObservation = nil
+    buffering = false
     cancelPreparation()
     player?.replaceCurrentItem(with: nil)
     player = nil
@@ -704,6 +731,7 @@ struct MovieReader: View {
   @State private var retry = 0
   @State private var line: MoviePlayback.Line?
   @State private var changing = false
+  @State private var handoff: MoviePlayback.LineHandoff?
   @State private var webReady = false
   @State private var webFailed = false
   @Environment(\.scenePhase) private var phase
@@ -717,6 +745,7 @@ struct MovieReader: View {
     else if phase == .active { center.activate(playback, label: tr("音声")) }
   }
   private func leavingForeground() {
+    handoff?.playing = false
     if !allowsBackground || !VoiceRemoteControls.shared.owns(playback) { playback.interrupt() }
     else { playback.holdSpeed(false); playback.checkpoint() }
   }
@@ -732,52 +761,130 @@ struct MovieReader: View {
       } catch {voiceBackgroundError=true}
     }
   }
-  var body: some View {
-    VStack {
-      HStack {
+  private func switchLine(to option: MoviePlayback.Line) {
+    guard !changing, !transitioned, playback.selectedLine != option.index else { return }
+    changing = true
+    if let snapshot = playback.lineHandoff() { handoff = snapshot }
+    playback.interrupt()
+    Task {
+      defer { changing = false }
+      guard await playback.checkpoint()?.value != false else {
+        handoff = nil
+        return
+      }
+      line = option
+      retry += 1
+    }
+  }
+
+  private func activate(_ player: AVPlayer) {
+    defer { handoff = nil }
+    if let handoff, handoff.key == key {
+      player.volume = handoff.volume
+      player.isMuted = handoff.muted
+      if #available(iOS 16, macOS 13, *) { player.defaultRate = handoff.speed }
+      if handoff.playing && !obscured && phase == .active { player.rate = handoff.speed }
+    } else if (!tracks.isEmpty || playlistPermission != nil) && playOnOpen && !obscured && phase == .active {
+      player.play()
+    }
+  }
+
+  private func speedMenu(_ player: AVPlayer) -> some View {
+    Menu {
+      ForEach([0.5, 0.75, 1, 1.25, 1.5, 2] as [Float], id: \.self) { rate in
+        Button {
+          playback.holdSpeed(false)
+          if #available(iOS 16, macOS 13, *) { player.defaultRate = rate }
+          if player.timeControlStatus != .paused { player.rate = rate }
+        } label: {
+          Text(rate.formatted() + "×").monospacedDigit()
+        }
+      }
+    } label: {
+      Label(tr("播放速度"), systemImage: "speedometer")
+        .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+    }
+    .disabled(!canSetSpeed(player))
+  }
+
+  private func canSetSpeed(_ player: AVPlayer) -> Bool {
+    if #available(iOS 16, macOS 13, *) { return true }
+    return player.timeControlStatus != .paused
+  }
+
+  @ViewBuilder private var playlistControls: some View {
+    Button { leaveForPlaylistItem(playlistPrevious) } label: {
+      Label(tr("上一集"), systemImage: "backward.end").labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+    }.disabled(playlistPrevious == nil || transitioned)
+    Menu {
+      ForEach(playlistItems) { item in
+        Button { leaveForPlaylistItem { choosePlaylistItem?(item.id) } } label: {
+          if item.id == key.workId { Label(item.title, systemImage: "checkmark") }
+          else { Text(item.title) }
+        }.disabled(item.id == key.workId)
+      }
+    } label: {
+      Label(tr("播放列表"), systemImage: "list.bullet")
+        .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+    }.disabled(transitioned)
+    Button { leaveForPlaylistItem(playlistNext) } label: {
+      Label(tr("下一集"), systemImage: "forward.end").labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+    }.disabled(playlistNext == nil || transitioned)
+  }
+
+  @ViewBuilder private var lineSelector: some View {
+    if let selected = playback.selectedLine, playback.options.indices.contains(selected) {
+      // Keep the menu snapshot stable if a refresh replaces the array while it is presented.
+      let options = playback.options
+      Menu {
+        ForEach(options.indices, id: \.self) { index in
+          Button { switchLine(to: MoviePlayback.Line(index: index, label: options[index].label)) } label: {
+            if index == selected { Label(options[index].label, systemImage: "checkmark") }
+            else { Text(options[index].label) }
+          }.disabled(index == selected)
+        }
+      } label: {
+        Label(options[selected].label, systemImage: "antenna.radiowaves.left.and.right")
+          .lineLimit(1).frame(minHeight: 44)
+      }.disabled(changing || transitioned)
+    }
+  }
+
+  private var movieHeader: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 8) {
         if showBack {
-          Button(tr("返回")) {
+          Button {
+            handoff?.playing = false
             playback.interrupt()
             Task { if await playback.checkpoint()?.value != false { back() } }
+          } label: {
+            Label(tr("返回"), systemImage: "chevron.backward")
+              .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
           }
         }
-        Text(title).lineLimit(2)
-        Spacer()
-        if playlistPermission != nil {
-          Menu {
-            ForEach(playlistItems) { item in
-              Button { leaveForPlaylistItem { choosePlaylistItem?(item.id) } } label: {
-                if item.id == key.workId { Label(item.title, systemImage: "checkmark") }
-                else { Text(item.title) }
-              }.disabled(item.id == key.workId)
-            }
-          } label: { Image(systemName: "list.bullet") }
-            .accessibilityLabel(Text(tr("播放列表"))).disabled(transitioned)
-          Button { leaveForPlaylistItem(playlistPrevious) } label: { Image(systemName: "backward.end") }
-            .accessibilityLabel(Text(tr("上一集"))).disabled(playlistPrevious == nil || transitioned)
-          Button { leaveForPlaylistItem(playlistNext) } label: { Image(systemName: "forward.end") }
-            .accessibilityLabel(Text(tr("下一集"))).disabled(playlistNext == nil || transitioned)
+        Text(title).font(.headline).lineLimit(2)
+          .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        if let player = playback.player, !playback.failed { speedMenu(player) }
+      }
+      if playlistPermission != nil || playback.options.count > 1 {
+        HStack(spacing: 6) {
+          if playlistPermission != nil { playlistControls }
+          if playback.options.count > 1 {
+            Spacer(minLength: 0)
+            lineSelector
+          }
         }
-        if playback.options.count > 1, let selected = playback.selectedLine {
-          Menu(playback.options[selected].label) {
-            ForEach(playback.options.indices, id: \.self) { index in
-              Button(playback.options[index].label) {
-                guard selected != index, !changing else { return }
-                let choice = MoviePlayback.Line(index: index, label: playback.options[index].label)
-                changing = true
-                playback.interrupt()
-                Task {
-                  defer { changing = false }
-                  if await playback.checkpoint()?.value != false {
-                    line = choice
-                    retry += 1
-                  }
-                }
-              }
-            }
-          }.disabled(changing)
-        }
-      }.padding()
+      }
+    }
+    .buttonStyle(.borderless)
+    .padding(.horizontal, 12).padding(.vertical, 2)
+    .background(.regularMaterial)
+  }
+
+  var body: some View {
+    VStack(spacing: 8) {
+      movieHeader
       if playback.failed {
         if let page = playback.confirmation {
           Text(tr("站点需要在浏览器中确认后访问"))
@@ -785,7 +892,8 @@ struct MovieReader: View {
         } else {
           Text(tr(playback.failureMessage ?? "媒体播放失败"))
         }
-        Button(tr("重试")) { retry += 1 }
+        Button(tr("重试")) { retry += 1 }.buttonStyle(.borderedProminent)
+        Spacer()
       } else if let web = playback.web {
         IsolatedSitePage(
           policy: .video(web), suspended: playback.webPaused || obscured || phase != .active,
@@ -802,6 +910,16 @@ struct MovieReader: View {
         }
       } else if let player = playback.player {
         movieSurface(player)
+          .overlay {
+            if playback.buffering {
+              HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(tr("正在缓冲…")).font(.callout)
+              }
+              .padding(12).background(.regularMaterial, in: Capsule())
+              .allowsHitTesting(false)
+            }
+          }
           .overlay(alignment: .topTrailing) {
             if playback.temporarySpeed {
               Text("2×").monospacedDigit().padding(6).background(.regularMaterial, in: Capsule())
@@ -861,17 +979,20 @@ struct MovieReader: View {
         }
         if playback.saveFailed { Button(tr("保存失败，请重试")) { playback.checkpoint() } }
       } else {
-        ProgressView()
+        ProgressView(tr("加载中…")).frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     }
     .task(id: retry) {
       webReady = false
       webFailed = false
-      let requestedMS=tracks.isEmpty ? nil : voiceTimeline?.requestedOffset(key.chapterId)
+      let requestedMS = tracks.isEmpty ? nil : voiceTimeline?.requestedOffset(key.chapterId)
+      let lineMS = handoff?.key == key ? handoff?.offsetMS : nil
       await playback.load(
         key: key, title: title, incognito: incognito, library: library, bundle: bundle, recording: recording, line: line,
-        playlistPermission: playlistPermission,initialOffsetMS:requestedMS)
+        playlistPermission: playlistPermission, initialOffsetMS: lineMS ?? requestedMS)
       guard !Task.isCancelled else{return}
+      if playback.failed { handoff?.playing = false }
+      if playback.web != nil { handoff = nil }
       if let state=voiceTimeline, !tracks.isEmpty, let player=playback.player {
         if let seconds=player.currentItem?.duration.seconds {state.length(key.chapterId,seconds)}
         if let requestedMS {state.acknowledge(key.chapterId,ms:requestedMS)}
@@ -887,12 +1008,12 @@ struct MovieReader: View {
       }
     }
     .onChange(of: playback.player) { player in
-      if (!tracks.isEmpty || playlistPermission != nil) && playOnOpen && !obscured && phase == .active { player?.play() }
+      if let player { activate(player) }
     }
     .onChange(of: phase) { if $0 != .active { leavingForeground() } else {syncVoiceControls()} }
     .onReceive(NotificationCenter.default.publisher(for:.parkPlaybackFocusClaimed)) { event in
       if let owner=event.object as? MoviePlayback, owner === playback { syncVoiceControls() }
-      else { VoiceRemoteControls.shared.end(playback) }
+      else { handoff?.playing = false; VoiceRemoteControls.shared.end(playback) }
     }
     .onReceive(NotificationCenter.default.publisher(for:VoiceRemoteControls.preferenceChanged)) { event in
       guard voiceAudio,let value=event.object as? NSNumber else{return}
@@ -907,8 +1028,9 @@ struct MovieReader: View {
     #if os(macOS)
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in leavingForeground() }
     #endif
-    .onChange(of: obscured) { if $0 { playback.interrupt() } }
+    .onChange(of: obscured) { if $0 { handoff?.playing = false; playback.interrupt() } }
     .onChange(of: incognito) { enabled in
+      handoff?.playing = false
       playback.setIncognito(enabled)
       voiceTimeline?.clear();showingVoiceTimeline=false;showingVoiceInfo=false
       if enabled && VoiceRemoteControls.shared.owns(playback) { playback.interrupt() } else {syncVoiceControls()}
@@ -919,11 +1041,12 @@ struct MovieReader: View {
         if (event.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
           == AVAudioSession.InterruptionType.began.rawValue
         {
+          handoff?.playing = false
           playback.interrupt()
         }
       }
     #endif
-    .onDisappear { playback.close() }
+    .onDisappear { handoff = nil; playback.close() }
   }
   @ViewBuilder private func movieSurface(_ player: AVPlayer) -> some View {
     #if os(iOS)

@@ -339,27 +339,13 @@ private struct ReversePreview:View {
   let close:()->Void
   @Environment(\.openURL) private var openURL
   @State private var image: CGImage?
-  @State private var zoom: CGFloat = 1
-  @GestureState private var magnification: CGFloat = 1
   @State private var failed=false
   @State private var attempt=0
   var body:some View {
     VStack {
       Button(tr("返回"),action:close)
       if let image {
-        GeometryReader { proxy in
-          let size=proxy.size
-          let fit=min(size.width/CGFloat(image.width),size.height/CGFloat(image.height))
-          let scale=max(1,min(6,zoom*magnification))
-          ScrollView([.horizontal,.vertical]) {
-            Image(decorative:image,scale:1).resizable()
-              .frame(width:CGFloat(image.width)*fit*scale,height:CGFloat(image.height)*fit*scale)
-              .frame(minWidth:size.width,minHeight:size.height)
-              .simultaneousGesture(MagnificationGesture().updating($magnification){value,state,_ in state=value}
-                .onEnded{zoom=max(1,min(6,zoom*$0))})
-              .onTapGesture(count:2){zoom=zoom>1 ? 1 : 2}
-          }
-        }
+        MagnifiableImage(image: image, label: tr("图片"), tr: tr)
       }
       else if let u=URL(string:address),["https","http"].contains(u.scheme?.lowercased() ?? ""),u.host != nil,u.user==nil,u.password==nil {
         Button(tr("在浏览器中打开")) {openURL(u){if !$0 {failed=true}}}

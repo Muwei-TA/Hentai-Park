@@ -213,6 +213,75 @@ struct ReaderTaps: ViewModifier {
     }
 }
 
+/// One decoded image for gallery, bundle, reference and attachment viewers.
+/// At fit size the enclosing gallery owns horizontal swipes. Zooming never refetches pixels.
+struct MagnifiableImage: View {
+    let image: CGImage
+    let label: String
+    let tr: (String) -> String
+    @State private var zoom: CGFloat = 1
+    @GestureState private var pinch: CGFloat = 1
+
+    private func bounded(_ value: CGFloat) -> CGFloat { min(6, max(1, value)) }
+
+    private func setZoom(_ value: CGFloat) {
+        zoom = bounded(value)
+    }
+
+    var body: some View {
+        GeometryReader { area in
+            let size = area.size
+            let fit = min(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
+            let scale = bounded(zoom * pinch)
+            let axes: Axis.Set = scale > 1 ? [.horizontal, .vertical] : []
+            ScrollViewReader { reader in
+                ScrollView(axes, showsIndicators: false) {
+                    Image(decorative: image, scale: 1).resizable()
+                        .frame(width: CGFloat(image.width) * fit * scale, height: CGFloat(image.height) * fit * scale)
+                        .frame(minWidth: size.width, minHeight: size.height)
+                        .contentShape(Rectangle())
+                        .accessibilityElement()
+                        .accessibilityLabel(Text(label))
+                        .accessibilityValue(Text(Double(zoom).formatted() + "×"))
+                        .accessibilityAdjustableAction { direction in
+                            switch direction {
+                            case .increment: setZoom(zoom + 1)
+                            case .decrement: setZoom(zoom - 1)
+                            @unknown default: break
+                            }
+                        }
+                        .simultaneousGesture(MagnificationGesture().updating($pinch) { value, state, _ in
+                            state = value
+                        }.onEnded { setZoom(zoom * $0) })
+                        .onTapGesture(count: 2) { setZoom(zoom > 1 ? 1 : 2) }
+                        .id("image")
+                }
+                .onChange(of: zoom > 1) { enlarged in
+                    if enlarged { reader.scrollTo("image", anchor: .center) }
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Menu {
+                    Button(tr("重置")) { setZoom(1) }
+                    ForEach([2, 3, 4, 6], id: \.self) { level in
+                        Button(String(level) + "×") { setZoom(CGFloat(level)) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.magnifyingglass")
+                        Text(Double(scale).formatted(.number.precision(.fractionLength(0...1))) + "×")
+                            .monospacedDigit()
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 44)
+                    .background(.regularMaterial, in: Capsule())
+                }
+                .buttonStyle(.borderless)
+                .padding(12)
+            }
+        }
+    }
+}
+
 struct ReaderArtwork: View {
     let image: CGImage
     let appearance: ComicAppearance?
