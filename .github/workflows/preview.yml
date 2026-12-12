@@ -1,0 +1,29 @@
+name: Native preview builds
+on:
+  push:
+    branches: ['codex/park-experience-*']
+    paths:
+      - 'clients/apple/**'
+      - 'clients/android/**'
+      - 'clients/windows/**'
+      - 'native/**'
+      - 'Cargo.*'
+      - 'tools/**'
+      - '.github/workflows/preview.yml'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/windows-*.yml'
+permissions:
+  contents: read
+concurrency:
+  group: native-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    uses: ./.github/workflows/check.yml
+  native:
+    uses: ./.github/workflows/build.yml
+    with:
+      matrix: '{"include":[{"platform":"android","os":"ubuntu-24.04","arch":"arm64-armv7-x64"},{"platform":"apple","os":"macos-15","arch":"universal"}]}'
+      preview: true
+  windows:
+    uses: ./.github/workflows/windows-release.yml
