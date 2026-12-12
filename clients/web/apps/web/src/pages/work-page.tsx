@@ -4,7 +4,7 @@ import { EmptyState, StatusMessage, showToast } from '@hentai-park/design-system
 import { workIdentityKey, type WorkTag } from '@hentai-park/domain-model';
 import { api, type ApiChapter } from '../api.js';
 import { SourceNames, navigateClick } from '../app/app-context.js';
-import { mediaLabels } from '../browse-ui.js';
+import { mediaLabels, NavigationIcon } from '../browse-ui.js';
 import { CategoryEditor, ChapterDownloads } from '../collection-controls.js';
 import { WorkDetails, WorkFacts } from '../content-controls.js';
 import { CoverImage } from '../cover-image.js';
@@ -17,6 +17,7 @@ import { StateView, errorMessage, useAsync, useServerVersion } from '../page-ui.
 import { FavoriteButton } from '../shared/favorite-button.js';
 import { TagPackReminder } from '../tag-pack-reminder.js';
 import { useOpenedSubscription } from '../subscription-navigation.js';
+import './work-page.css';
 
 const NAMESPACE_LABELS: Record<string, string> = {
   female: '女性标签',
@@ -274,13 +275,6 @@ export function WorkPage({
   if (state.loading && !work) {
     return (
       <>
-        <a
-          className="back-link"
-          href={'/source/' + encodeURIComponent(source)}
-          onClick={(event) => navigateClick(event, navigate, '/source/' + encodeURIComponent(source))}
-        >
-          {t('返回站点')}
-        </a>
         <section className="detail-layout work-overview detail-skeleton" aria-busy="true" aria-label={t('正在加载')}>
           <div className="detail-cover skeleton-block" />
           <div className="work-overview-content">
@@ -311,13 +305,15 @@ export function WorkPage({
 
   return (
     <>
-      <a
-        className="back-link"
-        href={'/source/' + encodeURIComponent(source)}
-        onClick={(event) => navigateClick(event, navigate, '/source/' + encodeURIComponent(source))}
-      >
-        {t('返回站点')}
-      </a>
+      {state.error || !work ? (
+        <a
+          className="back-link"
+          href={'/source/' + encodeURIComponent(source)}
+          onClick={(event) => navigateClick(event, navigate, '/source/' + encodeURIComponent(source))}
+        >
+          {t('返回站点')}
+        </a>
+      ) : null}
       <StateView loading={false} error={state.error} empty={false}>
         {work ? (
           <>
@@ -346,21 +342,30 @@ export function WorkPage({
               </div>
 
               <div className="work-overview-content">
-                <h1>{work.title}</h1>
-                <p className="chapter-state" style={{ overflowWrap: 'anywhere' }}>
-                  {t('来源：')}
-                  {sourceNames[work.source] ?? work.source}
-                  {t(' · 编号：')}
-                  {typeof work.workCode === 'string' && work.workCode ? work.workCode : work.workId}
-                </p>
-                {Array.isArray(work.actors) && work.actors.length ? (
-                  <p>
-                    {t('出演：')}
-                    {work.actors.join(' · ')}
+                <header className="work-heading">
+                  <h1>{work.title}</h1>
+                  <p className="chapter-state" style={{ overflowWrap: 'anywhere' }}>
+                    {t('来源：')}
+                    <a
+                      className="work-source-link"
+                      href={'/source/' + encodeURIComponent(source)}
+                      onClick={event => navigateClick(event, navigate, '/source/' + encodeURIComponent(source))}
+                      title={t('返回站点')}
+                    >
+                      {sourceNames[work.source] ?? work.source}
+                    </a>
+                    {t(' · 编号：')}
+                    {typeof work.workCode === 'string' && work.workCode ? work.workCode : work.workId}
                   </p>
-                ) : null}
+                  {Array.isArray(work.actors) && work.actors.length ? (
+                    <p>
+                      {t('出演：')}
+                      {work.actors.join(' · ')}
+                    </p>
+                  ) : null}
+                </header>
 
-                <div className="action-row">
+                <div className="action-row detail-actions">
                   {work.capabilities.metadataOnly && typeof work.workCode === 'string' && work.workCode ? (
                     <MetadataCodeSearch category={work.category ?? ''} keyword={work.workCode} navigate={navigate} />
                   ) : null}
@@ -370,6 +375,11 @@ export function WorkPage({
                       href={chapterHref(primaryChapter)}
                       onClick={(event) => navigateClick(event, navigate, chapterHref(primaryChapter))}
                     >
+                      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        {playback ? <path d="m7 4 13 8-13 8Z" fill="currentColor" /> :
+                          <path d="M12 6q-5-3-10-1v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14" />}
+                      </svg>
                       {primaryChapter.nodeType && !['audio', 'video'].includes(primaryChapter.nodeType)
                         ? t('查看附件')
                         : resumeChapter
@@ -385,6 +395,7 @@ export function WorkPage({
                   ) : null}
                   {canDownload ? (
                     <a className="secondary-link" href="#chapter-downloads">
+                      <NavigationIcon name="/downloads" />
                       {t('选择章节下载')}
                     </a>
                   ) : null}
@@ -393,6 +404,14 @@ export function WorkPage({
                   ) : (
                     <span>{t('资料条目 · 仅供查询原站信息')}</span>
                   )}
+                  {!work.capabilities.metadataOnly ? (
+                    <CategoryEditor
+                      key={'category:' + workIdentityKey({ source, id })}
+                      source={source}
+                      workId={id}
+                      title={work.title}
+                    />
+                  ) : null}
                 </div>
 
                 {resumeChapter ? (
@@ -414,14 +433,6 @@ export function WorkPage({
                 {work.capabilities.tavernAsset ? <TavernSourcePanel source={source} workId={id} /> : null}
 
                 <WorkFacts work={work} />
-                {!work.capabilities.metadataOnly ? (
-                  <CategoryEditor
-                    key={workIdentityKey({ source, id })}
-                    source={source}
-                    workId={id}
-                    title={work.title}
-                  />
-                ) : null}
               </div>
             </section>
 

@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { t } from './i18n.js';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { t, useLanguage } from './i18n.js';
 import { usePreferences, useWakeLock } from './preferences.js';
-import { buildSpreads, tapAction } from './reader-geometry.js';
+import { buildSpreads, lowerBound, tapAction, visiblePageAt } from './reader-geometry.js';
 import { ReaderOrientation } from './reader-orientation.js';
 import { ReaderTools } from './reader-tools.js';
+import { ReaderProgress } from './reader-progress.js';
 import { useReadingChrome } from './reading-chrome.js';
 import { api, type ComicReaderMode, type WorkReaderMode, type ImageTransform } from './api.js';
 import { ReaderPageActions, type SelectedReaderPage } from './reader-page-actions.js';
@@ -21,6 +22,7 @@ export function ImageReaderLayout({
   renderPage,
   pageTransform,
   pageNumber,
+  pageSizes,
   controls,
   notice,
   chapterFooter,
@@ -34,12 +36,14 @@ export function ImageReaderLayout({
   renderPage: (index: number, active: boolean, cropMargins: boolean) => ReactNode;
   pageTransform: (index: number) => ImageTransform | undefined;
   pageNumber?: (index: number) => number;
+  pageSizes?: readonly { width?: number; height?: number }[];
   controls?: ReactNode;
   notice?: ReactNode;
   chapterFooter?: ReactNode;
 }) {
   const chrome = useReadingChrome();
-  const [layout, setLayout] = useState<Layout>('scroll');
+  const language = useLanguage();
+  const [landscape, setLandscape] = useState(() => innerWidth > innerHeight);
   const [page, setPage] = useState(Math.min(initialPage, Math.max(0, count - 1)));
   const [zoom, setZoom] = useState(1);
   const [separated, setSeparated] = useState(false);
@@ -56,38 +60,24 @@ export function ImageReaderLayout({
   useWakeLock(p.keepScreenOn === true);
   const rtl = effectiveMode === 'rightToLeft';
   const cropMargins = p.readerCrop === true;
+  const layout: Layout = effectiveMode === 'vertical' ? 'scroll'
+    : p.readerDual === 'always' || (p.readerDual === 'landscape' && landscape) ? 'double' : 'single';
 
   useEffect(() => {
     if (prefs.ready) setSeparated(Number(p.readerGap) > 0);
   }, [prefs.ready, p.readerGap]);
 
   useEffect(() => {
-    if (!prefs.ready) return;
-    const update = () =>
-      setLayout(
-        effectiveMode === 'vertical'
-          ? 'scroll'
-          : p.readerDual === 'always' || (p.readerDual === 'landscape' && innerWidth > innerHeight)
-            ? 'double'
-            : 'single',
-      );
-    update();
+    const update = () => setLandscape(innerWidth > innerHeight);
     window.addEventListener('resize', update);
     return () => window.removeEventListener('resize', update);
-  }, [prefs.ready, effectiveMode, p.readerDual]);
-
-  const root = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const tools = root.current?.querySelector('.reader-tools');
-    if (!tools) return;
-    const measure = () => root.current?.style.setProperty('--reader-toolbar-height', tools.getBoundingClientRect().height + 'px');
-    const observer = new ResizeObserver(measure);
-    observer.observe(tools);
-    measure();
-    return () => observer.disconnect();
   }, []);
 
-  const figures = useRef<Array<HTMLElement | null>>([]);
+  const root = useRef<HTMLDivElement>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const figureAt = useCallback((index: number) => layout === 'scroll'
+    ? strip.current?.children.item(index) as HTMLElement | null
+    : strip.current?.querySelector<HTMLElement>(`figure[data-page-index="${index}"]`), [layout]);
   const [selectedPage, setSelectedPage] = useState<SelectedReaderPage>();
   const hold = useRef<{ timer: number; x: number; y: number } | undefined>(undefined);
   function cancelHold() {
@@ -96,7 +86,7 @@ export function ImageReaderLayout({
   }
   useEffect(() => cancelHold, [source, workId, title]);
   function openActions(index: number) {
-    const figure = figures.current[index];
+    const figure = figureAt(index);
     if (!figure) return false;
     cancelHold();
     if (pendingTap.current) window.clearTimeout(pendingTap.current.timer);
@@ -136,8 +126,8 @@ export function ImageReaderLayout({
   }, [zoom]);
 
   useEffect(() => {
-    if (layout !== 'scroll') {
-      setVisiblePages(new Set());
+    if (layout !== 'scroll' || !strip.current) {
+      setVisiblePages(old => old.size ? new Set() : old);
       return;
     }
     const visible = new Set<number>();
@@ -152,43 +142,118 @@ export function ImageReaderLayout({
       },
       { rootMargin: '600px 0px' },
     );
-    figures.current.forEach((figure) => {
-      if (figure) observer.observe(figure);
-    });
+    for (const figure of strip.current.children) observer.observe(figure);
     return () => observer.disconnect();
   }, [layout, count]);
+
+  useLayoutEffect(() => {
+    const pages = strip.current;
+    if (layout !== 'scroll' || !cropMargins || !pages) return;
+    // Cropping finishes after decoding. Preserve the displayed dimensions even when a
+    // canvas is removed, without measuring layout or retaining any of its pixels.
+    const remember = (canvas: HTMLCanvasElement) => {
+      if (canvas.hidden || !canvas.width || !canvas.height) return;
+      const figure = canvas.closest<HTMLElement>('figure[data-page-index]');
+      figure?.style.setProperty('--cropped-aspect', String(canvas.width / canvas.height));
+    };
+    const observer = new MutationObserver(changes => {
+      for (const { target } of changes) if (target instanceof HTMLCanvasElement) remember(target);
+    });
+    observer.observe(pages, { subtree: true, attributeFilter: ['hidden', 'width', 'height'] });
+    pages.querySelectorAll('canvas').forEach(remember);
+    return () => observer.disconnect();
+  }, [layout, cropMargins]);
 
   save.current = onPageChange;
   current.current = page;
 
-  const cover = p.readerCoverSingle === true ? 1 : 0;
-  const spreads = buildSpreads(count, aspects, layout === 'double', !!cover, layout === 'single' && p.readerSplitWide === true, rtl);
-  const spreadIndex = Math.max(
-    0,
-    spreads.findIndex((item) => item.pages.includes(page) && (!half || item.half === half)),
-  );
-  const spread = spreads[spreadIndex];
-  const start = layout === 'scroll' ? page : spread?.pages[0] ?? page;
-  const step = layout === 'scroll' ? 1 : spread?.pages.length ?? 1;
+  const dual = layout === 'double';
+  const split = layout === 'single' && p.readerSplitWide === true;
+  // Scroll and ordinary single-page reading have a 1:1 index. Only build spreads when needed.
+  const spreads = useMemo(() => dual || split
+    ? buildSpreads(count, aspects, dual, p.readerCoverSingle === true, split, rtl)
+    : undefined, [count, aspects, dual, split, p.readerCoverSingle, rtl]);
+  let spreadIndex = spreads ? lowerBound(spreads.length, i => spreads[i]!.pages.at(-1)! >= page) : page;
+  if (half && spreads?.[spreadIndex + 1]?.half === half && spreads[spreadIndex + 1]!.pages[0] === page) spreadIndex++;
+  const spread = spreads?.[spreadIndex];
+  const start = spread?.pages[0] ?? page;
+  const step = spread?.pages.length ?? 1;
+  const spreadCount = spreads?.length ?? count;
+  const preload = Number(p.preloadPages);
+
+  // Keep scroll positions and keyboard focus points stable without mounting offscreen images.
+  const scrollFigure = useCallback((index: number, content?: ReactNode) => {
+    const { width, height } = pageSizes?.[index] ?? {};
+    return (
+      <figure
+        key={index}
+        data-page-index={index}
+        tabIndex={0}
+        className={content ? undefined : 'reader-page-placeholder'}
+        style={width && height && width > 0 && height > 0 ? { '--page-aspect': width / height } as CSSProperties : undefined}
+        aria-label={t('第 {value0} 页', { value0: (pageNumber?.(index) ?? index) + 1 })}
+      >
+        {content}
+        {separated && p.readerShowPageNumber ? <figcaption>— {index + 1} —</figcaption> : null}
+      </figure>
+    );
+  }, [pageSizes, pageNumber, language, separated, p.readerShowPageNumber]);
+  const placeholders = useMemo(() => layout === 'scroll'
+    ? Array.from({ length: count }, (_, i) => scrollFigure(i))
+    : [], [layout, count, scrollFigure]);
+  const first = Math.max(0, start - preload);
+  const end = Math.min(count, start + step + preload);
+  const figures = placeholders.slice();
+  if (layout === 'scroll') {
+    const active = new Set(visiblePages);
+    for (let index = first; index < end; index++) active.add(index);
+    for (const index of active) {
+      if (index < count && prefs.ready) figures[index] = scrollFigure(index, renderPage(index, true, cropMargins));
+    }
+  } else {
+    for (let index = first; index < end; index++) {
+      const side = index === start ? spread?.half : undefined;
+      figures.push(
+        <figure
+          key={index}
+          data-page-index={index}
+          data-half={side}
+          hidden={index < start || index >= start + step}
+          tabIndex={0}
+          aria-label={t('第 {value0} 页', { value0: (pageNumber?.(index) ?? index) + 1 })}
+          style={{
+            gridColumn: dual && step === 1 ? '1 / -1' : undefined,
+            overflow: side ? 'hidden' : undefined,
+            maxWidth: side ? 'calc(75dvh * ' + aspects[index]! / 2 + ')' : undefined,
+          }}
+        >
+          {renderPage(index, prefs.ready, cropMargins)}
+          {p.readerShowPageNumber ? <figcaption>{t('第 ')}{index + 1}{t(' 页')}</figcaption> : null}
+        </figure>,
+      );
+    }
+  }
 
   const select = useCallback(
     (index: number) => {
       const value = Math.max(0, Math.min(count - 1, index));
+      // Long animated seeks would mount and fetch every page crossed on the way.
+      const adjacent = Math.abs(value - current.current) <= 1;
       userScrolling.current = false;
       anchorPage.current = layout === 'scroll' ? value : null;
       current.current = value;
       setPage(value);
       save.current?.(value);
       if (layout === 'scroll') {
-        figures.current[value]?.scrollIntoView({
+        figureAt(value)?.scrollIntoView({
           block: 'start',
-          behavior: p.readerAnimate && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant',
+          behavior: adjacent && p.readerAnimate && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant',
         });
       } else {
         viewport.current?.scrollIntoView({ block: 'nearest' });
       }
     },
-    [count, layout, p.readerAnimate],
+    [count, layout, p.readerAnimate, figureAt],
   );
 
   const move = (direction: number) => {
@@ -196,17 +261,17 @@ export function ImageReaderLayout({
       select(page + direction);
       return;
     }
-    const next = spreads[Math.max(0, Math.min(spreads.length - 1, spreadIndex + direction))];
-    if (next) {
-      setHalf(next.half);
-      select(next.pages[0]!);
-    }
+    const nextIndex = Math.max(0, Math.min(spreadCount - 1, spreadIndex + direction));
+    const next = spreads?.[nextIndex];
+    setHalf(next?.half);
+    select(next?.pages[0] ?? nextIndex);
   };
 
   useEffect(() => {
     const keyboard = (e: KeyboardEvent) => {
       if (
-        e.defaultPrevented ||
+        e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || document.hidden ||
+        document.querySelector('dialog[open]') ||
         (e.target instanceof Element && e.target.closest('input,textarea,select,button,a,[contenteditable="true"],dialog'))
       ) {
         return;
@@ -224,7 +289,7 @@ export function ImageReaderLayout({
     };
     window.addEventListener('keydown', keyboard);
     return () => window.removeEventListener('keydown', keyboard);
-  }, [select, start, step, rtl, half, aspects, p.readerSplitWide]);
+  }, [select, start, spreadIndex, spreadCount, spreads, rtl]);
 
   useEffect(() => {
     if (!prefs.ready || effectiveMode !== 'vertical' || layout !== 'scroll') return;
@@ -232,19 +297,10 @@ export function ImageReaderLayout({
     const update = () => {
       frame = 0;
       if (!userScrolling.current) return;
-      const target = innerHeight * 0.35;
-      let best = -1;
-      let bestDistance = Infinity;
-      figures.current.forEach((figure, index) => {
-        if (!figure) return;
-        const r = figure.getBoundingClientRect();
-        if (r.bottom <= 0 || r.top >= innerHeight) return;
-        const distance = r.top <= target && r.bottom >= target ? 0 : Math.min(Math.abs(r.top - target), Math.abs(r.bottom - target));
-        if (distance < bestDistance) {
-          best = index;
-          bestDistance = distance;
-        }
-      });
+      const pages = strip.current;
+      if (!pages || pages.children.length !== count) return;
+      const best = visiblePageAt(count, current.current, innerHeight,
+        index => pages.children[index]!.getBoundingClientRect());
       if (best >= 0 && best !== current.current) {
         current.current = best;
         setPage(best);
@@ -291,18 +347,29 @@ export function ImageReaderLayout({
   }, [layout, count, prefs.ready, effectiveMode]);
 
   useLayoutEffect(() => {
-    const pages = figures.current[0]?.parentElement;
+    const pages = strip.current;
     if (layout !== 'scroll' || !pages) return;
+    if (current.current > 0) anchorPage.current = current.current;
     let frame = 0;
+    let width = innerWidth;
     const release = () => { anchorPage.current = null; };
     const restore = () => {
       frame = 0;
       const index = anchorPage.current;
-      if (index !== null) figures.current[index]?.scrollIntoView({ block: 'start', behavior: 'instant' });
+      if (index !== null) figureAt(index)?.scrollIntoView({ block: 'start', behavior: 'instant' });
     };
     const reflow = () => {
       if (!frame && anchorPage.current !== null) frame = requestAnimationFrame(restore);
     };
+    const resize = () => {
+      if (width === innerWidth) return;
+      width = innerWidth;
+      if (current.current > 0) {
+        anchorPage.current = current.current;
+        reflow();
+      }
+    };
+    window.addEventListener('resize', resize);
     // 上方图片解码也会改变保存页的位置，而保存页本身的高度可能没有变化。
     const observer = new ResizeObserver(reflow);
     observer.observe(pages);
@@ -314,6 +381,7 @@ export function ImageReaderLayout({
     reflow();
     return () => {
       observer.disconnect();
+      window.removeEventListener('resize', resize);
       pages.removeEventListener('load', reflow, true);
       window.removeEventListener('wheel', release, true);
       window.removeEventListener('pointerdown', release, true);
@@ -321,7 +389,7 @@ export function ImageReaderLayout({
       window.removeEventListener('keydown', release, true);
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [layout, count]);
+  }, [layout, count, figureAt]);
 
   const changeMode = async (mode: ComicReaderMode | null) => {
     if (!selectedMode || savingMode) return;
@@ -339,118 +407,140 @@ export function ImageReaderLayout({
     }
   };
 
+  const pager = (
+    <div className="reader-floating-bar image-reader-pagination">
+      <ReaderProgress
+        label={t('跳转到指定页')}
+        min={1}
+        max={Math.max(1, count)}
+        value={page + 1}
+        rtl={rtl}
+        atStart={spreadIndex === 0}
+        atEnd={spreadIndex >= spreadCount - 1}
+        turn={move}
+        seek={target => {
+          setHalf(undefined);
+          select(target - 1);
+        }}
+      />
+    </div>
+  );
+
   return (
     <div ref={root} className={'comic-reader' + (cropMargins ? ' reader-crop' : '')}>
-      {title ? <h1 className="reader-heading">{title}</h1> : null}
       {notice}
       {prefs.error ? <p role="status">{prefs.error}</p> : null}
       {modeError || workMode.error ? <p role="alert">{modeError || errorMessage(workMode.error)}
         <button className="chip" onClick={() => { setModeError(''); retryMode(attempt => attempt + 1); }}>{t('重试')}</button>
       </p> : null}
 
-      <div className={chrome.mobile ? 'mobile-reading-panel' : ''} hidden={chrome.mobile && !chrome.open}>
-        <ReaderTools title={t('阅读器控制')}>
-          <div className="reader-controls" role="toolbar" aria-label={t('阅读器控制')}>
-            <label>
-              {t('阅读模式（仅本作）')}
-              <select
-                aria-label={t('阅读模式（仅本作）')}
-                value={layout === 'scroll' ? 'vertical' : rtl ? 'rightToLeft' : 'leftToRight'}
-                disabled={!selectedMode || savingMode}
-                onChange={e => void changeMode(e.target.value as ComicReaderMode)}
-              >
-                <option value="vertical">{t('上下滚动')}</option>
-                <option value="rightToLeft">{t('从右到左（日漫）')}</option>
-                <option value="leftToRight">{t('从左到右')}</option>
-              </select>
-            </label>
-
-            {selectedMode?.mode && <>
-              {selectedMode.mode !== p.readerMode && <button className="chip" disabled={prefs.busy || savingMode}
-                onClick={() => void prefs.save({readerMode:selectedMode.mode})}>{t('设为默认')}</button>}
-              <button className="chip" disabled={savingMode} onClick={() => void changeMode(null)}>{t('跟随默认')}</button>
-            </>}
-            {layout !== 'scroll' ? (
+      <div className="comic-reader-head">
+        {title ? <h1 className="reader-heading">{title}</h1> : null}
+        {layout !== 'scroll' && !chrome.mobile ? pager : null}
+        <div className={chrome.mobile ? 'mobile-reading-panel' : 'comic-tools'} hidden={chrome.mobile && !chrome.open}>
+          <ReaderTools title={t('阅读器控制')} focusPanel>
+            <div className="reader-controls" role="toolbar" aria-label={t('阅读器控制')}>
               <label>
-                {t('阅读布局')}
+                {t('阅读模式（仅本作）')}
                 <select
-                  aria-label={t('阅读布局')}
-                  value={layout}
-                  onChange={e => void prefs.save({ readerDual: e.target.value === 'double' ? 'always' : 'off' })}
+                  aria-label={t('阅读模式（仅本作）')}
+                  value={layout === 'scroll' ? 'vertical' : rtl ? 'rightToLeft' : 'leftToRight'}
+                  disabled={!selectedMode || savingMode}
+                  onChange={e => void changeMode(e.target.value as ComicReaderMode)}
                 >
-                  <option value="single">{t('单页')}</option>
-                  <option value="double">{t('双页')}</option>
+                  <option value="vertical">{t('上下滚动')}</option>
+                  <option value="rightToLeft">{t('从右到左（日漫）')}</option>
+                  <option value="leftToRight">{t('从左到右')}</option>
                 </select>
               </label>
-            ) : (
-              <label>
-                {t('滚动样式')}
-                <select
-                  aria-label={t('滚动样式')}
-                  value={separated ? 'separated' : 'seamless'}
-                  onChange={(event) => {
-                    const next = event.target.value === 'separated';
-                    setSeparated(next);
-                    void prefs.save({ readerGap: next ? 16 : 0, ...(next ? { readerShowPageNumber: true } : {}) });
-                  }}
-                >
-                  <option value="seamless">{t('无缝连续')}</option>
-                  <option value="separated">{t('留缝与页码')}</option>
-                </select>
-              </label>
-            )}
 
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <input
-                type="checkbox"
-                checked={cropMargins}
-                onChange={(e) => void prefs.save({ readerCrop: e.target.checked })}
-              />
-              {t('自动切白边')}
-            </label>
+              {selectedMode?.mode && <>
+                {selectedMode.mode !== p.readerMode && <button className="chip" disabled={prefs.busy || savingMode}
+                  onClick={() => void prefs.save({readerMode:selectedMode.mode})}>{t('设为默认')}</button>}
+                <button className="chip" disabled={savingMode} onClick={() => void changeMode(null)}>{t('跟随默认')}</button>
+              </>}
+              {layout !== 'scroll' ? (
+                <label>
+                  {t('阅读布局')}
+                  <select
+                    aria-label={t('阅读布局')}
+                    value={layout}
+                    onChange={e => void prefs.save({ readerDual: e.target.value === 'double' ? 'always' : 'off' })}
+                  >
+                    <option value="single">{t('单页')}</option>
+                    <option value="double">{t('双页')}</option>
+                  </select>
+                </label>
+              ) : (
+                <label>
+                  {t('滚动样式')}
+                  <select
+                    aria-label={t('滚动样式')}
+                    value={separated ? 'separated' : 'seamless'}
+                    onChange={(event) => {
+                      const next = event.target.value === 'separated';
+                      setSeparated(next);
+                      void prefs.save({ readerGap: next ? 16 : 0, ...(next ? { readerShowPageNumber: true } : {}) });
+                    }}
+                  >
+                    <option value="seamless">{t('无缝连续')}</option>
+                    <option value="separated">{t('留缝与页码')}</option>
+                  </select>
+                </label>
+              )}
 
-            <span className="reader-control-group" role="group" aria-label={t('缩放比例')}>
-              <button
-                className="chip"
-                aria-label={t('缩小')}
-                disabled={zoom <= 0.5}
-                onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))))}
-              >
-                −
-              </button>
-              <span role="status" aria-label={t('缩放比例')}>
-                {Math.round(zoom * 100)}%
-              </span>
-              <button
-                className="chip"
-                aria-label={t('放大')}
-                disabled={zoom >= 3}
-                onClick={() => setZoom((z) => Math.min(3, Number((z + 0.1).toFixed(1))))}
-              >
-                +
-              </button>
-            </span>
-
-            <details className="reader-advanced">
-              <summary>{t('高级加载设置')}</summary>
-              <label>
-                {t('预加载页数')}
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <input
-                  type="number"
-                  min={0}
-                  max={10}
-                  value={Number(p.preloadPages)}
-                  disabled={!prefs.ready || prefs.busy}
-                  onChange={(e) => void prefs.save({ preloadPages: Number(e.target.value) })}
+                  type="checkbox"
+                  checked={cropMargins}
+                  onChange={(e) => void prefs.save({ readerCrop: e.target.checked })}
                 />
+                {t('自动切白边')}
               </label>
-            </details>
-            <a href="/settings?section=reading">{t('阅读设置')}</a>
-            {controls}
-            <button type="button" className="chip" onClick={() => openActions(page)}>{t('漫画页面')} · {t('更多')}</button>
-            <ReaderOrientation value={p.readerOrientation} />
-          </div>
-        </ReaderTools>
+
+              <span className="reader-control-group" role="group" aria-label={t('缩放比例')}>
+                <button
+                  className="chip"
+                  aria-label={t('缩小')}
+                  disabled={zoom <= 0.5}
+                  onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(1))))}
+                >
+                  −
+                </button>
+                <span role="status" aria-label={t('缩放比例')}>
+                  {Math.round(zoom * 100)}%
+                </span>
+                <button
+                  className="chip"
+                  aria-label={t('放大')}
+                  disabled={zoom >= 3}
+                  onClick={() => setZoom((z) => Math.min(3, Number((z + 0.1).toFixed(1))))}
+                >
+                  +
+                </button>
+              </span>
+
+              <details className="reader-advanced">
+                <summary>{t('高级加载设置')}</summary>
+                <label>
+                  {t('预加载页数')}
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={Number(p.preloadPages)}
+                    disabled={!prefs.ready || prefs.busy}
+                    onChange={(e) => void prefs.save({ preloadPages: Number(e.target.value) })}
+                  />
+                </label>
+              </details>
+              <a href="/settings?section=reading">{t('阅读设置')}</a>
+              {controls}
+              <button type="button" className="chip" onClick={() => openActions(page)}>{t('漫画页面')} · {t('更多')}</button>
+              <ReaderOrientation value={p.readerOrientation} />
+            </div>
+          </ReaderTools>
+        </div>
       </div>
 
       <div
@@ -562,6 +652,32 @@ export function ImageReaderLayout({
         }}
       >
         <div
+          ref={strip}
+          onContextMenu={event => {
+            const figure = (event.target as Element).closest<HTMLElement>('figure[data-page-index]');
+            if (figure && openActions(Number(figure.dataset.pageIndex))) {
+              event.preventDefault();
+              figure.focus({ preventScroll: true });
+            }
+          }}
+          onKeyDown={event => {
+            const target = event.target as HTMLElement;
+            if (target.matches('figure[data-page-index]') &&
+              (event.key === 'Enter' || event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) &&
+              openActions(Number(target.dataset.pageIndex))) event.preventDefault();
+          }}
+          onLoadCapture={event => {
+            const image = event.target;
+            if (!(image instanceof HTMLImageElement) || !image.naturalHeight) return;
+            const figure = image.closest<HTMLElement>('figure[data-page-index]');
+            if (!figure) return;
+            const index = Number(figure.dataset.pageIndex);
+            const ratio = image.naturalWidth / image.naturalHeight;
+            figure.style.setProperty('--loaded-aspect', String(ratio));
+            if (ratio !== aspects[index] && (ratio > 1 || aspects[index])) {
+              setAspects(old => ({ ...old, [index]: ratio }));
+            }
+          }}
           className={
             'comic-pages ' +
             (layout === 'scroll'
@@ -577,90 +693,11 @@ export function ImageReaderLayout({
             gap: layout === 'scroll' ? (separated ? Number(p.readerGap) : 0) : Number(p.readerGap),
           }}
         >
-          {Array.from({ length: count }, (_, index) => (
-            <figure
-              key={index}
-              ref={(el) => {
-                figures.current[index] = el;
-              }}
-              style={{
-                background: String(p.readerBackground),
-                gridColumn: layout === 'double' && step === 1 ? '1 / -1' : undefined,
-                overflow: spread?.half ? 'hidden' : undefined,
-                maxWidth: layout === 'single' && spread?.half ? 'calc(75dvh * ' + aspects[index]! / 2 + ')' : undefined,
-              }}
-              data-page-index={index}
-              tabIndex={0}
-              aria-label={t('第 {value0} 页', { value0: (pageNumber?.(index) ?? index) + 1 })}
-              onContextMenu={event => {
-                if (openActions(index)) {
-                  event.preventDefault();
-                  event.currentTarget.focus({ preventScroll: true });
-                }
-              }}
-              onKeyDown={event => {
-                if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) && openActions(index)) event.preventDefault();
-              }}
-              data-half={layout === 'single' && index === start ? spread?.half : undefined}
-              onLoadCapture={(event) => {
-                const image = event.target;
-                if (image instanceof HTMLImageElement && image.naturalHeight) {
-                  const ratio = image.naturalWidth / image.naturalHeight;
-                  setAspects((old) => (old[index] === ratio ? old : { ...old, [index]: ratio }));
-                }
-              }}
-              hidden={layout !== 'scroll' && (index < start || index >= start + step)}
-            >
-              {renderPage(
-                index,
-                prefs.ready &&
-                  ((layout === 'scroll' && visiblePages.has(index)) ||
-                    (index >= Math.max(0, start - Number(p.preloadPages)) && index < start + step + Number(p.preloadPages))),
-                cropMargins,
-              )}
-              <figcaption hidden={!p.readerShowPageNumber}>
-                {layout === 'scroll' && separated ? '— ' + (index + 1) + ' —' : t('第 ') + (index + 1) + t(' 页')}
-              </figcaption>
-            </figure>
-          ))}
+          {figures}
         </div>
       </div>
 
-      {/* Bottom Floating Seek Bar & Pagination */}
-      <div className="reader-floating-bar image-reader-pagination">
-        <div className="reader-seek-row" style={{ direction: rtl && layout !== 'scroll' ? 'rtl' : 'ltr' }}>
-          <button
-            type="button"
-            className="chip"
-            disabled={layout === 'scroll' ? page === 0 : spreadIndex === 0}
-            onClick={() => move(-1)}
-          >
-            {t('上一页')}
-          </button>
-          <input
-            type="range"
-            aria-label={t('跳转到指定页')}
-            min={1}
-            max={Math.max(1, count)}
-            value={page + 1}
-            onChange={(e) => {
-              setHalf(undefined);
-              select(Number(e.target.value) - 1);
-            }}
-          />
-          <span aria-live="polite">
-            {page + 1} / {count}
-          </span>
-          <button
-            type="button"
-            className="chip"
-            disabled={layout === 'scroll' ? page >= count - 1 : spreadIndex >= spreads.length - 1}
-            onClick={() => move(1)}
-          >
-            {t('下一页')}
-          </button>
-        </div>
-      </div>
+      {layout === 'scroll' || chrome.mobile ? pager : null}
 
       {selectedPage && <ReaderPageActions page={selectedPage} close={() => setSelectedPage(undefined)} />}
       {chapterFooter}

@@ -102,32 +102,40 @@ export function hexToSeedColor(hex: string): number {
   return ((0xff000000 | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]) >>> 0);
 }
 
-/** Derives WCAG AA contrast-safe accent tokens from a user seed color (ARGB int or hex string). */
+// In sRGB an HSL lightness cannot predict contrast (notably for yellow and blue).
+// Check the actual rounded colors against both the tonal surface and action label.
+function luminance(hex: string) {
+  const [r, g, b] = parseHexColor(hex)!.map(byte => {
+    const c = byte / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
 export function computeSeedPalette(seedColor: number | string | undefined, mode: 'light' | 'dark') {
-  const normalizedHex = seedColorToHex(seedColor);
-  const rgb = normalizedHex ? parseHexColor(normalizedHex) : null;
-  if (!rgb) {
-    return mode === 'dark'
-      ? { accent: '#8db7e6', accentHover: '#b4d2f1', soft: '#21344b', onAction: '#0b1522', themeMeta: '#0d1119' }
-      : { accent: '#2f6fae', accentHover: '#245b90', soft: '#e8f1fb', onAction: '#ffffff', themeMeta: '#edf1f8' };
-  }
-  const [h, s] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  const sat = Math.max(0.38, Math.min(0.82, s));
-  if (mode === 'dark') {
-    return {
-      accent: hslToHex(h, sat * 0.85, 0.72),
-      accentHover: hslToHex(h, sat * 0.9, 0.8),
-      soft: hslToHex(h, sat * 0.55, 0.22),
-      onAction: '#0b121c',
-      themeMeta: '#0d1119',
-    };
+  const [h, s] = rgbToHsl(...parseHexColor(seedColorToHex(seedColor) ?? '#c96442')!);
+  const dark = mode === 'dark';
+  const sat = Math.min(0.84, s * 1.15);
+  const soft = hslToHex(h, sat * 0.48, dark ? 0.21 : 0.94);
+  const onAction = dark ? '#211813' : '#ffffff';
+  const background = dark
+    ? Math.max(luminance(soft), luminance(onAction), luminance('#393839'))
+    : Math.min(luminance(soft), luminance(onAction), luminance('#e3e1de'));
+  let lightness = dark ? 0.74 : 0.41;
+  const step = dark ? 0.01 : -0.01;
+  let accent = hslToHex(h, sat, lightness);
+  for (let i = 0; i < 42; i++) {
+    const ratio = (luminance(accent) + 0.05) / (background + 0.05);
+    if ((dark ? ratio : 1 / ratio) >= 4.5) break;
+    lightness += step;
+    accent = hslToHex(h, sat, lightness);
   }
   return {
-    accent: hslToHex(h, sat, 0.39),
-    accentHover: hslToHex(h, sat, 0.32),
-    soft: hslToHex(h, sat * 0.65, 0.93),
-    onAction: '#ffffff',
-    themeMeta: '#edf1f8',
+    accent,
+    accentHover: hslToHex(h, sat, lightness + step * 6),
+    soft,
+    onAction,
+    themeMeta: dark ? '#151516' : '#faf9f6',
   };
 }
 

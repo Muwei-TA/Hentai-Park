@@ -30,7 +30,7 @@ Browser
 
 读取内容的生产链是 `Web -> API -> SourceCatalog -> SourceHost -> source-runner -> plugin -> network broker`。发现和搜索调用真实插件，作品详情与章节保存稳定字段；音声目录通过真实分页产生稳定节点和可恢复进度。插件参数由运行时适配成冻结能力语义，Web 不按站点名写规则。搜索范围、游标、请求取消与来源失败状态必须贯通整条链，不能以缓存 SQL 查询或本地页面筛选替代真实来源查询。
 
-封面、漫画、原生视频、音声与字幕由 SourceCatalog 生成会话绑定的 `authorizationId`。Web 只提交 `{source, resourceKey, authorizationId}` 申请短期 token；API 从服务器事实中刷新当前资源，并通过受 DNS 钉扎和权限约束的媒体代理返回数据。上游 URL、内联 HLS 密钥、上传图片及验证 HTML 不进入普通实体与日志。HLS 主清单、分段清单、分片和密钥继续使用同一授权链；子资源 URL 只包含不透明 ID。
+封面、漫画、原生视频、音声与字幕由 SourceCatalog 生成会话绑定的 `authorizationId`。Web 对提供 `directUrl` 的封面和缩略图使用同源图片代理，其他路径提交 `{source, resourceKey, authorizationId}` 申请短期 token。两种路径均由 API 校验会话和当前权限，通过 DNS 钉扎的媒体代理读取。并发请求同一图片授权时合并解析，最后一位读者离开时取消上游工作。上游 URL、内联 HLS 密钥、上传图片及验证 HTML 不进入普通实体与日志。HLS 主清单、分段清单、分片和密钥继续使用同一授权链；子资源 URL 只包含不透明 ID。
 
 站点安装/更新只接受受信索引中校验过 SHA-256 的包，权限变更和 minAppVersion 在宿主边界检查。安装日志的 prepared/committed/rolled_back 支持失败恢复；注册表中的插件路径相对当前插件目录重建。用户私有状态按源保存，账号状态须由插件真实确认，访问网页或取得 Cookie 不能直接作为登录成功证据。
 

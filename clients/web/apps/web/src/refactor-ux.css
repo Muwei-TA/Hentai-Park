@@ -78,8 +78,8 @@
 
   .segmented-tab.active {
     background: var(--browse-surface) !important;
-    color: var(--browse-text) !important;
-    box-shadow: 0 2px 8px rgb(0 0 0 / 10%);
+    color: var(--action) !important;
+    box-shadow: inset 0 0 0 1px var(--browse-border), var(--desktop-shadow);
   }
 
   .segmented-badge {
@@ -175,7 +175,11 @@
     pointer-events: none;
   }
 
-  .browse-cover-bottom-scrim span {
+  .browse-cover-bottom-scrim:not(:has(span)) {
+    display: block;
+  }
+
+  .browse-cover-bottom-scrim, .browse-cover-bottom-scrim span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -439,30 +443,48 @@
   .app-lock-overlay {
     position: fixed;
     inset: 0;
-    z-index: 9500;
-    display: grid;
-    place-items: center;
-    padding: 24px;
-    background: rgb(10 14 22 / 84%);
-    backdrop-filter: blur(24px) saturate(130%);
-    -webkit-backdrop-filter: blur(24px) saturate(130%);
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    border: none;
+    box-sizing: border-box;
+    place-items: safe center;
+    padding: 20px;
+    overscroll-behavior: contain;
+    background: var(--desktop-bg);
+    color: var(--browse-text);
   }
+  .app-lock-overlay[open] { display: grid; }
+  .app-lock-overlay::backdrop { background: #151516; }
 
   .app-lock-card {
+    box-sizing: border-box;
     width: min(100%, 380px);
+    min-width: 0;
     padding: 28px 24px;
     border-radius: 22px;
     background: var(--browse-surface);
     border: 1px solid var(--browse-border);
-    box-shadow: 0 24px 60px rgb(0 0 0 / 40%);
+    box-shadow: var(--desktop-glass-shadow);
     display: grid;
     gap: 16px;
+    overflow-wrap: anywhere;
   }
 
   .app-lock-card h2 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     margin: 0;
-    font-size: 20px;
+    font-size: 22px;
+    line-height: 1.4;
   }
+  .app-lock-card h2 svg { flex: none; color: var(--control-accent); }
+  .app-lock-card p { margin: 0 0 4px; color: var(--browse-muted); font-size: 14px; line-height: 1.65; }
+  .app-lock-card label { min-width: 0; }
+  .app-lock-card input, .app-lock-card button { width: 100%; min-height: 46px; }
 
   /* SearchCombobox floating dropdown */
   .search-combobox-wrap {
@@ -580,34 +602,6 @@
     padding: 10px 16px calc(14px + var(--safe-bottom));
     background: linear-gradient(to top, rgb(0 0 0 / 72%), transparent);
     z-index: 3;
-  }
-
-  /* Fullscreen Immersive Reader Chrome & Seek Bar */
-  .reader-floating-bar {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 10px 16px;
-    border-radius: 16px;
-    background: var(--floating-glass, var(--browse-surface));
-    border: 1px solid var(--browse-border);
-    box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
-    margin-block: 10px;
-  }
-
-  .reader-seek-row {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    width: 100%;
-    font-variant-numeric: tabular-nums;
-    font-size: 13px;
-  }
-
-  .reader-seek-row input[type='range'] {
-    flex: 1;
-    min-width: 0;
   }
 
   /* Fix broken readerCrop CSS: never object-fit: cover */

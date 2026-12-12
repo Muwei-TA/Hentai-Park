@@ -6,7 +6,7 @@ import { CategoryCatalog, SourceNames, hrefFor, navigateClick } from '../app/app
 import { mediaLabels } from '../browse-ui.js';
 import { FavoriteButton } from './favorite-button.js';
 import { CategoryEditor } from '../collection-controls.js';
-import { CoverImage } from '../cover-image.js';
+import { CoverImage, useImageVisibility } from '../cover-image.js';
 import { t } from '../i18n.js';
 import { TranslatedTag } from '../language-tools.js';
 import { useBackDismissable, useSharedState } from '../native.js';
@@ -23,6 +23,19 @@ function formatCompactMeta(work: ApiWork): string {
   return parts.slice(0, 2).join(' · ');
 }
 
+function CoverPlaceholder({kind}: {kind: string}) {
+  const drawing = kind === 'video'
+    ? 'M9 7v10l8-5Z M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0Z'
+    : kind === 'voice'
+      ? 'M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4'
+      : 'M12 6Q8 3 2 4v15q6-1 10 2 4-3 10-2V4q-6-1-10 2v15M5 9l4 .7M5 13l4 .7';
+  return (
+    <svg className="cover-placeholder" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={drawing} />
+    </svg>
+  );
+}
+
 export function WorkCard({
   work,
   navigate,
@@ -32,6 +45,7 @@ export function WorkCard({
   openHref,
   compact = false,
   progressLabel,
+  progressFraction,
   onRemove,
 }: {
   work: ApiWork;
@@ -42,6 +56,7 @@ export function WorkCard({
   openHref?: string;
   compact?: boolean;
   progressLabel?: string;
+  progressFraction?: number;
   onRemove?: () => void;
 }) {
   const prefs = useContext(PreferenceSettingsContext);
@@ -80,7 +95,17 @@ export function WorkCard({
   ]
     .filter(Boolean)
     .join(' · ');
-  const scrimMeta = progressLabel ?? formatCompactMeta(work);
+  // The frame preserves the full card size and keyboard targets while clipped.
+  const { frame, ready } = useImageVisibility(cacheScope === 'cards');
+  const mediaLabel = t(work.capabilities.metadataOnly ? '资料' : mediaLabels[work.mediaKind] ?? work.mediaKind);
+  const scrimMeta = !compact && (progressLabel ?? formatCompactMeta(work));
+  const badge = isLive ? (
+    <span className="browse-badge browse-badge-live">LIVE</span>
+  ) : prefs.badgeUnread !== false && Number(work.unreadCount) > 0 ? (
+    <span className="browse-badge browse-badge-accent">{work.unreadCount} {t('未读')}</span>
+  ) : prefs.badgeDownloaded !== false && work.downloaded === true ? (
+    <span className="browse-badge">{t('已下载')}</span>
+  ) : null;
 
   return (
     <article
@@ -107,6 +132,7 @@ export function WorkCard({
       ) : null}
 
       <div
+        ref={frame}
         style={{ aspectRatio: coverAspect }}
         className={
           'browse-cover-frame cover ' +
@@ -114,39 +140,29 @@ export function WorkCard({
           (work.coverBlurred ? ' source-blurred' : '')
         }
       >
-        {work.coverAuthorization ? (
+        {!ready ? null : work.coverAuthorization ? (
           <CoverImage
             authorization={work.coverAuthorization}
             alt={work.title + t('封面')}
             className="cover-image"
             retryLabel={t('重试封面')}
             scope={cacheScope}
+            eager={cacheScope === 'cards'}
             allowUnblur
           />
-        ) : null}
+        ) : <CoverPlaceholder kind={work.mediaKind} />}
         <a
           href={actionHref}
           className="browse-cover-link"
           aria-label={t('打开作品 ') + work.title}
           onClick={(event) => navigateClick(event, navigate, actionHref)}
         >
-          <div className="browse-cover-top-badges">
-            {isLive ? (
-              <span className="browse-badge browse-badge-live">LIVE</span>
-            ) : prefs.badgeUnread !== false && Number(work.unreadCount) > 0 ? (
-              <span className="browse-badge browse-badge-accent">
-                {work.unreadCount} {t('未读')}
-              </span>
-            ) : prefs.badgeDownloaded !== false && work.downloaded === true ? (
-              <span className="browse-badge">{t('已下载')}</span>
-            ) : (
-              <span />
-            )}
-          </div>
-          <div className="browse-cover-bottom-scrim">
-            <span>{t(work.capabilities.metadataOnly ? '资料' : mediaLabels[work.mediaKind] ?? work.mediaKind)}</span>
-            {scrimMeta ? <span>{scrimMeta}</span> : null}
-          </div>
+          {badge && <div className="browse-cover-top-badges">{badge}</div>}
+          {ready && (
+            <div className="browse-cover-bottom-scrim">
+              {scrimMeta ? <><span>{mediaLabel}</span><span>{scrimMeta}</span></> : mediaLabel}
+            </div>
+          )}
         </a>
         <button
           ref={menuButton}
@@ -181,11 +197,17 @@ export function WorkCard({
             ))}
           </div>
         ) : null}
-        {compact && onRemove ? (
-          <button className="work-card-remove chip" type="button" onClick={onRemove}>
-            {t('移除')}
-          </button>
-        ) : null}
+        {compact && (
+          <div className="resume-status">
+            {progressLabel && <bdi>{progressLabel}</bdi>}
+            {progressFraction !== undefined && <progress max={1} value={progressFraction} aria-label={t('继续看') + ' · ' + work.title} />}
+            {onRemove && (
+              <button className="work-card-remove" type="button" title={t('移除')} aria-label={t('移除') + ' · ' + work.title} onClick={onRemove}>
+                <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" fill="none" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6" /></svg>
+              </button>
+            )}
+          </div>
+        )}
         {manageCollections ? <CategoryEditor source={work.source} workId={work.workId} title={work.title} /> : null}
       </div>
 

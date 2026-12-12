@@ -17,7 +17,9 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 gradle -p clients/android :app:assembleRelease
 ```
 
-测试包可使用 `:app:assembleDebug -PparkAbis=x86_64`。正式签名读取 `android/key.properties` 中的 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。构建保留原包名、数据目录和凭据存储；加密存储依赖的版本和摘要仍由 `pubspec.lock` 固定。
+测试包可使用 `:app:assembleDebug -PparkPreview=true -PparkAbis=x86_64`。省略 `parkAbis` 可生成三种架构。预览包使用 `.preview` 应用标识后缀和调试签名，独立存储数据。不同构建机的调试签名可能不同，覆盖安装前先核对证书。
+
+正式签名读取 `android/key.properties` 中的 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。构建保留原包名、数据目录和凭据存储；加密存储依赖的版本和摘要仍由 `pubspec.lock` 固定。
 
 ### iPhone、iPad 与 macOS
 
@@ -253,6 +255,8 @@ GitHub Release 正文就是应用内更新对话框的内容，由各平台更�
 - 订阅附件与图片共用媒体缓存上限，可在“我的 → 存储”中查看和清理；正在使用的附件受保护。缓存只保存可重建的媒体，不替代下载或备份。
 
 ## 跨平台构建与发布
+
+[原生预览工作流](../.github/workflows/preview.yml) 仅监听 `codex/park-experience-*` 分支上的客户端、共享核心、运行脚本和相关构建文件变更。它以仓库只读权限复用现有检查和打包流程。测试附件保留七天，包含 Android 三种架构的调试签名 APK、Windows x64 与 ARM64 未签名安装程序和便携包、通用 macOS 应用及未签名 iOS IPA。核验各包的摘要、应用标识和目标架构后再安装。iPhone 和 iPad 真机安装仍须匹配的签名与描述文件。预览流程不创建版本标签或 Release，不读取正式签名密钥。
 
 - `release.yml` 在 `codex/release-*` 候选分支推送后构建全平台。可以在默认分支手动选择 `build`。候选运行生成 Android 三个 ABI 的正式签名 APK、Apple IPA 与通用 macOS ZIP、Windows 两种架构的安装程序与便携包，并检查 Web 双架构镜像构建。
 - 将通过验收的同一提交放到默认分支并创建版本标签，再在标签上执行 `publish`。填写构建运行号和三个已验 APK 摘要。流程核对提交、工件、包名、版本码、ABI 和证书，用两个原生架构的运行器构建并合并 Web 镜像，随后把原工件附到同一 GitHub Release。发布工作流也可在默认分支运行，此时填写已签收的标签以定位原工件。

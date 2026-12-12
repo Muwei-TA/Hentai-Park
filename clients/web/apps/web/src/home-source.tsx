@@ -1,106 +1,189 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { type ApiWork, type Source, type DiscoveryShelf } from './api.js';
-import { Arrow, ContentShelf } from './browse-ui.js';
-import { errorMessage } from './page-ui.js';
-import { t, pluginText } from './i18n.js';
-
-import {usePreferences} from './preferences.js';
-import { browseSession } from './browse-session-cache.js';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import type { ApiWork, Source, DiscoveryShelf } from './api.js';
 import { navigateClick } from './app/app-context.js';
+import { browseSession, pauseHiddenShelf } from './browse-session-cache.js';
+import { ContentShelf } from './browse-ui.js';
+import { useImageVisibility } from './cover-image.js';
+import { pluginText, t } from './i18n.js';
+import { errorMessage } from './page-ui.js';
+import { usePreferences } from './preferences.js';
 
-/** Each displayed source owns its request and cursor, just as an Android feed session does. */
-export function HomeSource({ source, visible, directory, hiddenWorks = false, saving = false, onToggleHidden, navigate, renderItem }: {
-  source: Source; visible: boolean; directory: boolean;
-  hiddenWorks?: boolean; saving?: boolean; onToggleHidden?: () => void;
-  navigate: (url: string) => void; renderItem: (work: ApiWork) => ReactNode;
+type ShelfProps = {
+  source: Source;
+  navigate: (url: string) => void;
+  renderItem: (work: ApiWork) => ReactNode;
+};
+
+export function HomeSource({
+  source, visible, directory, hiddenWorks = false, saving = false, onToggleHidden, navigate, renderItem,
+}: ShelfProps & {
+  visible: boolean;
+  directory: boolean;
+  hiddenWorks?: boolean;
+  saving?: boolean;
+  onToggleHidden?: () => void;
 }) {
-  const prefs=usePreferences();directory=directory||prefs.settings.dataSavingMode!=='off';
-  const root = useRef<HTMLElement>(null);
-  const [activated, setActivated] = useState(false);
+  const prefs = usePreferences();
+  const directoryOnly = directory || prefs.settings.dataSavingMode !== 'off';
   const manifest = source.manifest ?? {};
-  const feeds = manifest.feeds as Array<{key:string;label?:string;options?:Array<{key:string;default?:unknown}>}> | undefined;
+  const capabilities = manifest.capabilities as Record<string, unknown> | undefined;
+  const feeds = manifest.feeds as Array<{ key: string; options?: Array<{ key: string; default?: unknown }> }> | undefined;
   const feed = String(manifest.defaultFeed ?? feeds?.[0]?.key ?? '');
-  const filters = JSON.stringify(Object.fromEntries((feeds?.find(item => item.key === feed)?.options ?? []).filter(option => option.default !== undefined).map(option => [option.key,option.default])));
-  const identity = JSON.stringify([source.source,source.updatedAt,source.enabled,source.installed,source.manifest,feed,filters]);
-  const session = useMemo(() => browseSession(source,feed,filters),[identity]);
-  const snapshot = useSyncExternalStore(session.subscribe,session.getSnapshot);
-  const {pages,loading,error} = snapshot;
-  const hasPages = pages.length > 0;
-  const canLoad = prefs.ready && !directory && !hiddenWorks && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && !!feed;
+  const canLoad = visible && prefs.ready && !directoryOnly && !hiddenWorks && capabilities?.feed === true && !!feed;
+  const { frame, ready } = useImageVisibility<HTMLElement>(canLoad);
+  useEffect(() => {
+    if (!canLoad) pauseHiddenShelf(source.source);
+  }, [canLoad, source.source]);
+
+  if (!visible) return null;
   const name = pluginText(manifest, String(manifest.name ?? source.source));
   const href = '/source/' + encodeURIComponent(source.source);
-  const albumHref = feed && (manifest.capabilities as Record<string, unknown> | undefined)?.album === true
-    ? '/album/' + encodeURIComponent(source.source) + '?scope=' + encodeURIComponent(JSON.stringify({ feed, options: JSON.parse(filters) }))
+  if (directoryOnly) {
+    return (
+      <a className="source-directory-card" href={href} onClick={event => navigateClick(event, navigate, href)}>
+        <span>{name}</span>
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+          <path d="m9 5 7 7-7 7" />
+        </svg>
+      </a>
+    );
+  }
+
+  const options = Object.fromEntries((feeds?.find(item => item.key === feed)?.options ?? [])
+    .filter(option => option.default !== undefined).map(option => [option.key, option.default]));
+  const albumHref = feed && capabilities?.album === true
+    ? '/album/' + encodeURIComponent(source.source) + '?scope=' + encodeURIComponent(JSON.stringify({ feed, options }))
     : undefined;
+  const channelHref = '/channel/' + encodeURIComponent(source.source);
+  const mediaKind = manifest.isPlayable === true || manifest.type === 'video' ? 'video' : String(manifest.type ?? 'comic');
+  const toggleLabel = t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载');
 
-  useEffect(() => {
-    const element = root.current;
-    if (!element || !visible || !canLoad || activated) return;
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) { setActivated(true); observer.disconnect(); }
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [visible, canLoad, activated]);
+  return (
+    <section ref={frame} className="source-shelves" data-home-source={source.source}>
+      <div className="section-header source-heading">
+        <h2><a href={href} onClick={event => navigateClick(event, navigate, href)}>{name}</a></h2>
+        <div className="source-heading-actions">
+          {albumHref && <a href={albumHref} onClick={event => navigateClick(event, navigate, albumHref)}>{t('打开相册')}</a>}
+          {capabilities?.feed === true && onToggleHidden && (
+            <button
+              className="source-visibility" disabled={saving} aria-pressed={hiddenWorks}
+              aria-label={toggleLabel} title={toggleLabel} onClick={onToggleHidden}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
+                <circle cx="12" cy="12" r="3" />
+                {hiddenWorks && <path d="m3 3 18 18" />}
+              </svg>
+            </button>
+          )}
+          <a href={href} onClick={event => navigateClick(event, navigate, href)}>{t('进入站点')}</a>
+        </div>
+      </div>
+      {canLoad ? (
+        ready ? (
+          <HomeFeed
+            source={source} name={name} feed={feed} filters={JSON.stringify(options)}
+            mediaKind={mediaKind} navigate={navigate} renderItem={renderItem}
+          />
+        ) : <HomeShelfSkeleton mediaKind={mediaKind} active={false} />
+      ) : hiddenWorks ? null : capabilities?.subscription ? (
+        <div className="source-feed-actions">
+          <a className="chip" href={channelHref} onClick={event => navigateClick(event, navigate, channelHref)}>{t('打开频道')}</a>
+          <p className="muted">{t('此站点不提供公开推荐，使用上方的可用入口浏览。')}</p>
+        </div>
+      ) : (
+        <p className="muted">{t(capabilities?.reverseSearch || capabilities?.metadataSearch || manifest.rankingOnly
+          ? '此站点不提供公开推荐，使用上方的可用入口浏览。'
+          : '此来源不提供公开目录，可从已收藏作品或作品直达链接进入。')}</p>
+      )}
+    </section>
+  );
+}
 
+/** Only shelves that have entered the viewport open a persistent feed or subscribe to its updates. */
+function HomeFeed({ source, name, feed, filters, mediaKind, navigate, renderItem }: ShelfProps & {
+  name: string;
+  feed: string;
+  filters: string;
+  mediaKind: string;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const identity = JSON.stringify([source.source, source.updatedAt, source.enabled, source.installed, source.manifest, feed, filters]);
+  const session = useMemo(() => browseSession(source, feed, filters), [identity]);
+  const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
+  const { pages, loading, error } = snapshot;
+  const hasPages = pages.length > 0;
+  useEffect(() => session.retainVisibleShelf(), [session]);
   useEffect(() => {
-    if (activated && visible && canLoad) return session.retainVisibleShelf();
-    if (!visible || !canLoad) session.pauseIfHidden();
-  }, [activated, visible, canLoad, session]);
-  useEffect(() => {
-    if (activated && visible && canLoad && !error) void session.load();
-  }, [activated, visible, canLoad, session, snapshot, error]);
+    if (!error) void session.load();
+  }, [session, snapshot, error]);
+
   useLayoutEffect(() => {
-    if (!visible || !canLoad) return;
-    const track = root.current?.querySelector<HTMLElement>('.shelf-carousel:not(.home-skeleton-carousel) .shelf-track');
+    const track = root.current?.querySelector<HTMLElement>('.shelf-carousel .shelf-track');
     if (!track) return;
     const key = JSON.stringify([source.source, feed, filters]);
     const saved = window.history.state?.hpShelfOffsets?.[key];
     track.scrollLeft = Number.isFinite(saved) ? saved : session.scrollLeft;
-    const save = () => { if (track.isConnected && track.getClientRects().length) session.scrollLeft = track.scrollLeft; };
+    const save = () => {
+      if (track.isConnected && track.clientWidth) session.scrollLeft = track.scrollLeft;
+    };
     const saveEntry = () => {
       if (!track.getClientRects().length) return;
       const state = window.history.state ?? {};
-      window.history.replaceState({...state, hpShelfOffsets: {...state.hpShelfOffsets, [key]: track.scrollLeft}}, '');
+      window.history.replaceState({ ...state, hpShelfOffsets: { ...state.hpShelfOffsets, [key]: track.scrollLeft } }, '');
     };
-    track.addEventListener('scroll',save,{passive:true});
-    window.addEventListener('hp:before-navigate',saveEntry);
+    track.addEventListener('scroll', save, { passive: true });
+    window.addEventListener('hp:before-navigate', saveEntry);
     return () => {
-      track.removeEventListener('scroll',save);
-      window.removeEventListener('hp:before-navigate',saveEntry);
+      track.removeEventListener('scroll', save);
+      window.removeEventListener('hp:before-navigate', saveEntry);
     };
-  }, [session,hasPages,visible,canLoad,source.source,feed,filters]);
+  }, [session, hasPages, source.source, feed, filters]);
 
-  const items: ApiWork[] = [];
-  const seen = new Set<string>();
-  for (const page of pages) {
-    const sections = page.sections;
-    const grouped = new Set(sections?.flatMap(section => section.items.map(item => item.workId)) ?? []);
-    // Android's home preview appends section items in source order to one shelf.
-    // Full source pages retain their section boundaries and real pagination.
-    const ordered = [...(sections?.flatMap(section => section.items) ?? []), ...page.items.filter(item => !grouped.has(item.workId))];
-    for (const item of ordered) { const key=JSON.stringify([item.source,item.workId]); if (!seen.has(key)) { seen.add(key); items.push(item); } }
-  }
-  const shelf: DiscoveryShelf = {key:source.source,source:source.source,feedKey:feed,title:name,items};
+  const items = useMemo(() => {
+    const seen = new Set<string>();
+    const unique: ApiWork[] = [];
+    for (const page of pages) {
+      // Sections precede ungrouped works. Full source pages retain their section boundaries.
+      const grouped = page.sections?.flatMap(section => section.items) ?? [];
+      const groupedIds = new Set(grouped.map(item => item.workId));
+      for (const item of [...grouped, ...page.items.filter(item => !groupedIds.has(item.workId))]) {
+        const key = JSON.stringify([item.source, item.workId]);
+        if (!seen.has(key)) {
+          seen.add(key);
+          unique.push(item);
+        }
+      }
+    }
+    return unique;
+  }, [pages]);
+  const shelf: DiscoveryShelf = { key: source.source, source: source.source, feedKey: feed, title: name, items };
   const nextCursor = pages.at(-1)?.page.nextCursor;
-  const loadNext = useCallback(() => { if (nextCursor) void session.load(true); }, [nextCursor,session]);
-  if(directory)return <a className="source-directory-card" href={href} hidden={!visible} onClick={event=>{if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}><span>{name}</span><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m9 5 7 7-7 7"/></svg></a>;
-  return <section ref={root} hidden={!visible} className="source-shelves" data-home-source={source.source} aria-busy={loading}>
-    <div className="section-header source-heading"><h2><a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{name}</a></h2><div className="source-heading-actions">
-      {albumHref && <a href={albumHref} onClick={event => navigateClick(event, navigate, albumHref)}>{t('打开相册')}</a>}
-      {!directory && (manifest.capabilities as Record<string,unknown> | undefined)?.feed === true && onToggleHidden ? <button className="source-visibility" disabled={saving} aria-pressed={hiddenWorks} aria-label={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} title={t(hiddenWorks ? '显示该站点的作品并自动加载' : '隐藏该站点的作品并停止自动加载')} onClick={onToggleHidden}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>{hiddenWorks?<path d="m3 3 18 18"/>:null}</svg></button>:null}<a href={href} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(href);}}}>{t('进入站点')}</a></div></div>
-    {canLoad ? <>
-      {pages.length ? <ContentShelf shelf={shelf} heading={false} local navigate={navigate} renderItem={renderItem} onReachEnd={visible && nextCursor && !loading && !error ? loadNext : undefined} /> : null}
-      {!pages.length && (!activated || loading) ? <HomeShelfSkeleton mediaKind={manifest.isPlayable === true ? 'video' : manifest.type === 'article' ? 'article' : 'comic'} /> : null}
-      {error ? <div className="source-feed-status" role="status"><p>{errorMessage(error)}</p><button className="chip" onClick={() => void session.retry()}>{t('重试')}</button></div> : null}
-    </> : !directory && !hiddenWorks && (manifest.capabilities as Record<string,unknown> | undefined)?.subscription ? <div className="source-feed-actions"><a className="chip" href={'/channel/' + encodeURIComponent(source.source)} onClick={event => {if(event.button===0&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&!event.altKey){event.preventDefault();navigate(event.currentTarget.getAttribute('href')!);}}}>{t('打开频道')}</a><p className="muted">{t('此站点不提供公开推荐，使用上方的可用入口浏览。')}</p></div> : !directory && !hiddenWorks ? <p className="muted">{t((manifest.capabilities as Record<string,unknown> | undefined)?.reverseSearch || (manifest.capabilities as Record<string,unknown> | undefined)?.metadataSearch || manifest.rankingOnly ? '此站点不提供公开推荐，使用上方的可用入口浏览。' : '此来源不提供公开目录，可从已收藏作品或作品直达链接进入。')}</p> : null}
-  </section>;
+  const loadNext = useCallback(() => { if (nextCursor) void session.load(true); }, [nextCursor, session]);
+
+  return (
+    <div ref={root} aria-busy={loading}>
+      {hasPages ? (
+        <ContentShelf
+          shelf={shelf} heading={false} local navigate={navigate} renderItem={renderItem}
+          onReachEnd={nextCursor && !loading && !error ? loadNext : undefined}
+        />
+      ) : !error ? <HomeShelfSkeleton mediaKind={mediaKind} active /> : null}
+      {error ? (
+        <div className="source-feed-status" role="status">
+          <p>{errorMessage(error)}</p>
+          <button className="chip" onClick={() => void session.retry()}>{t('重试')}</button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
-function HomeShelfSkeleton({mediaKind}:{mediaKind:'comic'|'video'|'article'}) {
-  return <div className="shelf-carousel home-skeleton-carousel" role="status" aria-label={t('正在加载')}>
-    <button className="shelf-side shelf-side-start" disabled aria-label={t('向前浏览')}><Arrow previous full /></button>
-    <div className={'shelf-track shelf-'+mediaKind} tabIndex={-1} aria-hidden="true"><div className="home-skeleton-strip" data-media-kind={mediaKind} /></div>
-    <button className="shelf-side shelf-side-end" disabled aria-label={t('向后浏览')}><Arrow full /></button>
-  </div>;
+function HomeShelfSkeleton({ mediaKind, active }: { mediaKind: string; active: boolean }) {
+  // One placeholder reserves the same row height until the shelf enters the viewport.
+  return (
+    <div className={'shelf-track shelf-' + mediaKind + ' shelf-loading'} role="status" aria-label={t('正在加载')}>
+      {Array.from({ length: active ? 8 : 1 }, (_, key) => <div key={key} aria-hidden="true" className="shelf-item" />)}
+    </div>
+  );
 }

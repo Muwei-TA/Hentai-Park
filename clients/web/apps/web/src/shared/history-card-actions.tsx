@@ -1,10 +1,12 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { Suspense, useContext, useEffect, useRef, useState } from 'react';
 import { showToast } from '@hentai-park/design-system';
 import { api, type ApiWork } from '../api.js';
 import { SourceCatalog } from '../app/app-context.js';
-import { InteractionPanel } from '../content-controls.js';
+import { lazyView } from '../app/lazy-view.js';
 import { t } from '../i18n.js';
 import { errorMessage } from '../page-ui.js';
+
+const InteractionPanel = lazyView(() => import('../content-controls.js').then(module => module.InteractionPanel));
 
 export function HistoryCardActions({ work }: { work: ApiWork }) {
   const source = useContext(SourceCatalog).data?.find(item => item.source === work.source);
@@ -71,7 +73,11 @@ export function HistoryCardActions({ work }: { work: ApiWork }) {
     </fieldset>}
     {source?.enabled && capabilities?.interaction === true && <details onToggle={event => setInteraction(event.currentTarget.open)}>
       <summary>{t('原站互动')}</summary>
-      {interaction && <InteractionPanel source={work.source} workId={work.workId} />}
+      {interaction && (
+        <Suspense fallback={<p role="status">{t('正在加载')}</p>}>
+          <InteractionPanel source={work.source} workId={work.workId} />
+        </Suspense>
+      )}
     </details>}
     {error && <p role="alert">{error}</p>}
   </>;

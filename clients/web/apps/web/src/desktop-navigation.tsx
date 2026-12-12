@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { t } from './i18n.js';
 import { getInternalNavDepth } from './native.js';
 
@@ -54,15 +55,24 @@ export function DesktopBack({ location, navigate }: { location: string; navigate
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
           <path d="M20 12H4m7-7-7 7 7 7" />
         </svg>
-        {t(label)}
+        <span>{t(label)}</span>
       </a>
     </div>
   );
 }
 
 export function DesktopScrollTop() {
-  return (
-    <button
+  const anchor = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!anchor.current) return;
+    const observer = new IntersectionObserver(([entry]) => setVisible(!entry?.isIntersecting), { rootMargin: '240px 0px 0px' });
+    observer.observe(anchor.current);
+    return () => observer.disconnect();
+  }, []);
+  return <>
+    <div ref={anchor} className="scroll-anchor" aria-hidden="true" />
+    {visible && <button
       className="desktop-scroll-top"
       type="button"
       aria-label={t('回到顶部')}
@@ -71,7 +81,9 @@ export function DesktopScrollTop() {
         window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
       }
     >
-      {t('回到顶部')}
-    </button>
-  );
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+        <path d="M12 20V5m-7 7 7-7 7 7" />
+      </svg>
+    </button>}
+  </>;
 }

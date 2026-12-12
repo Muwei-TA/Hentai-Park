@@ -1,29 +1,48 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useState, type ReactNode } from 'react';
 import { EmptyState, StatusMessage, confirmAction, showToast } from '@hentai-park/design-system';
 import { api, historyScopeKey, type ApiWork, type Source } from '../api.js';
 import { SourceCatalog, navigateClick } from '../app/app-context.js';
-import { FeatureIcon, categoryInScope, categoryLabels, domainHref, domainOrder } from '../browse-ui.js';
-import { clearBrowseSessions } from '../browse-session-cache.js';
-import { clearCoverImages } from '../cover-image.js';
+import { Arrow, FeatureIcon, categoryInScope, categoryLabels, domainHref, domainOrder } from '../browse-ui.js';
+import { refreshBrowseSessions } from '../browse-session-cache.js';
 import { HomeSourcePicker, useHomePreferences } from '../home-preferences.js';
 import { siteResponseTimes } from '../site-speed.js';
 import { HomeSource } from '../home-source.js';
 import { t } from '../i18n.js';
-import { PageHeader, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
+import { errorMessage, useAsync, useServerVersion } from '../page-ui.js';
 import { usePreferences } from '../preferences.js';
 import { SearchBox } from '../shared/search-combobox.js';
 import { WorkCard } from '../shared/work-card.js';
 import { isWorkBlocked } from '@hentai-park/domain-model';
 import { DiscoveryTranslation, useDiscoveryTranslation } from '../discovery-translation.js';
 
+import { useShelfScroll } from '../shelf-scroll.js';
+import { clock } from '../media-time.js';
+
+function DomainNavigation({children, identity}: {children: ReactNode; identity: string}) {
+  const {track, edges, move} = useShelfScroll<HTMLElement>(identity, 'links');
+  return (
+    <div className="domain-rail">
+      <nav className="domain-nav" aria-label={t('内容领域')} ref={track}>{children}</nav>
+      {edges.scrollable && (
+        <div className="domain-pager">
+          <button type="button" disabled={edges.start} onClick={() => move(-1)} aria-label={t('向前浏览') + ' · ' + t('内容领域')}><Arrow previous /></button>
+          <button type="button" disabled={edges.end} onClick={() => move(1)} aria-label={t('向后浏览') + ' · ' + t('内容领域')}><Arrow /></button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DiscoverPage({
   navigate,
   category,
   sitesOnly = false,
+  homeMenu,
 }: {
   navigate: (to: string) => void;
   category?: string;
   sitesOnly?: boolean;
+  homeMenu?: ReactNode;
 }) {
   const homePreferences = useHomePreferences();
   const translation = useDiscoveryTranslation();
@@ -81,24 +100,13 @@ export function DiscoverPage({
   const [hiddenHistory, setHiddenHistory] = useState<string[]>([]);
   const [removingHistory, setRemovingHistory] = useState<string>();
   const [refreshing, setRefreshing] = useState(false);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
 
   useEffect(() => {
     if (prefs.ready) {
       setExpanded(Array.isArray(prefs.settings.homeExpandedDomains) ? (prefs.settings.homeExpandedDomains as string[]) : []);
     }
   }, [prefs.ready, prefs.settings.homeExpandedDomains]);
-
-  const continueTrack = useRef<HTMLDivElement>(null);
-  const [historyEdges, setHistoryEdges] = useState({ start: true, end: true, scrollable: false });
-  const moveHistory = (direction: number) => {
-    const track = continueTrack.current;
-    if (track) {
-      track.scrollBy({
-        left: direction * (getComputedStyle(track).direction === 'rtl' ? -1 : 1) * track.clientWidth * 0.85,
-        behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-      });
-    }
-  };
 
   const sources = useContext(SourceCatalog);
   const [knownSources, setKnownSources] = useState<Source[]>([]);
@@ -116,6 +124,7 @@ export function DiscoverPage({
           ? {
               source: entry.source,
               workId: entry.workId,
+              subtitle: entry.chapterTitle ?? undefined,
               title: entry.workTitle,
               sourceUrl: '',
               mediaKind: entry.mediaKind ?? 'comic',
@@ -131,7 +140,7 @@ export function DiscoverPage({
     },
     [scope, retries, sitesOnly],
     undefined,
-    { refreshKey: historyVersion, cacheKey: 'home-history:' + JSON.stringify([scope, sitesOnly]) },
+    { refreshKey: historyVersion + historyRefresh, cacheKey: 'home-history:' + JSON.stringify([scope, sitesOnly]) },
   );
 
   useEffect(() => setHiddenHistory([]), [scope, sitesOnly]);
@@ -159,34 +168,9 @@ export function DiscoverPage({
     }
   };
 
-  useEffect(() => {
-    const track = continueTrack.current;
-    if (!track) return;
-    const card = track.querySelector<HTMLElement>('.work-card, .continue-card');
-    const update = () => {
-      setHistoryEdges({
-        start: Math.abs(track.scrollLeft) < 2,
-        end: Math.abs(track.scrollLeft) + track.clientWidth >= track.scrollWidth - 2,
-        scrollable: track.scrollWidth > track.clientWidth + 2,
-      });
-      if (card && track.parentElement) {
-        const bounds = card.getBoundingClientRect();
-        track.parentElement.style.setProperty(
-          '--shelf-control-center',
-          `${bounds.top + bounds.height / 2 - track.parentElement.getBoundingClientRect().top}px`,
-        );
-      }
-    };
-    const observer = new ResizeObserver(update);
-    observer.observe(track);
-    if (card) observer.observe(card);
-    track.addEventListener('scroll', update, { passive: true });
-    update();
-    return () => {
-      observer.disconnect();
-      track.removeEventListener('scroll', update);
-    };
-  }, [visibleHistory.length, sitesOnly]);
+  const { track: continueTrack, edges: historyEdges, move: moveHistory } = useShelfScroll<HTMLDivElement>(
+    JSON.stringify([visibleHistory.length, visibleHistory[0]?.entry.source, visibleHistory[0]?.entry.workId]), 'cards',
+  );
 
   const sourcePositions = new Map(homePreferences.order.map((source, index) => [source, index]));
   const responseTimes = siteResponseTimes();
@@ -236,11 +220,13 @@ export function DiscoverPage({
     if (refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off') return;
     setRefreshing(true);
     try {
-      const result = await api.discovery({ categories: scope, refresh: true });
-      clearBrowseSessions();
-      clearCoverImages();
-      setRetries((v) => v + 1);
-      if (result.sources.some(source => source.status === 'error')) showToast(t('部分站点暂不可用'), 'danger');
+      const feeds = selectedSources.filter(({ source, manifest }) =>
+        !homePreferences.hidden.includes(source) &&
+        (manifest?.capabilities as Record<string, unknown> | undefined)?.feed === true,
+      );
+      setHistoryRefresh(value => value + 1);
+      const failures = await refreshBrowseSessions(feeds.map(item => item.source));
+      if (failures) showToast(t('部分站点暂不可用'), 'danger');
       else showToast(t('已刷新推荐内容'), 'success');
     } catch (error) {
       showToast(errorMessage(error), 'danger');
@@ -257,7 +243,7 @@ export function DiscoverPage({
   );
 
   const domainNav = (
-    <nav className="domain-nav" aria-label={t('内容领域')}>
+    <DomainNavigation identity={JSON.stringify([category, categories])}>
       {!category ? (
         <a href="/subscriptions" onClick={(event) => navigateClick(event, navigate, '/subscriptions')}>
           {t('订阅')}
@@ -283,7 +269,7 @@ export function DiscoverPage({
           {t('订阅')}
         </a>
       ) : null}
-    </nav>
+    </DomainNavigation>
   );
 
   useEffect(() => {
@@ -320,43 +306,57 @@ export function DiscoverPage({
   }
   return (
     <DiscoveryTranslation.Provider value={sitesOnly ? null : translation}>
-      <PageHeader
-        title={sitesOnly ? t('全部站点') : category ? t(categoryLabels[category] ?? category) : t('发现')}
-        description={category ? undefined : t('按内容领域发现，前往喜欢的站点继续浏览。')}
-      >
-        {!sitesOnly ? (
-          <button type="button" className="chip" disabled={refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off'} onClick={() => void refreshHome()}>
-            {refreshing ? t('正在刷新…') : t('刷新推荐')}
-          </button>
-        ) : null}
-        {!sitesOnly && <>
-          <button className="chip" disabled={!translation.ready} onClick={() => void translation.start()}>{t('翻译当前页面')}</button>
-          {translation.enabled && <button className="chip" onClick={translation.original}>{t('显示原文')}</button>}
-        </>}
-        {rankSources.length ? (
-          <a
-            className="feature-entry"
-            href={'/rankings' + (category ? '?category=' + encodeURIComponent(category) : '')}
-            onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
-          >
-            <FeatureIcon name="rankings" />
-            <span>{t('排行榜')}</span>
-          </a>
-        ) : null}
-        {reverseAvailable ? (
-          <a
-            className="feature-entry"
-            href="/search?mode=reverse#reverse-search"
-            onClick={(event) => navigateClick(event, navigate, '/search?mode=reverse#reverse-search')}
-          >
-            <FeatureIcon name="reverse" />
-            <span>{t('图片反搜')}</span>
-          </a>
-        ) : null}
-      </PageHeader>
+      <header className="discovery-header">
+        {homeMenu}
+        <h1>{sitesOnly ? t('全部站点') : category ? t(categoryLabels[category] ?? category) : t('发现')}</h1>
+        {!sitesOnly && searchable.length > 0 && (
+          <div className="discovery-search">
+            <SearchBox navigate={navigate} historyCategory={category} onSearch={search} />
+          </div>
+        )}
+        <div className="discovery-actions">
+          {!sitesOnly ? (
+            <button type="button" className="tool-button" title={t('刷新推荐')} disabled={refreshing || !prefs.ready || prefs.settings.dataSavingMode !== 'off'} onClick={() => void refreshHome()}>
+              <svg width="19" height="19" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4 11a8 8 0 0 1 14-4l2 3m0-6v6h-6M20 13a8 8 0 0 1-14 4l-2-3m0 6v-6h6"/>
+              </svg>
+              <span>{refreshing ? t('正在刷新…') : t('刷新推荐')}</span>
+            </button>
+          ) : null}
+          {!sitesOnly && <>
+            <button className="tool-button" title={t('翻译当前页面')} disabled={!translation.ready} onClick={() => void translation.start()}>
+              <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.7" fill="none" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 6h12M9 3v3M6 10q2 5 6 6M13 6q-2 9-10 12M12 21l4.5-11 4.5 11m-7.5-3.5h6"/>
+              </svg>
+              <span>{t('翻译当前页面')}</span>
+            </button>
+            {translation.enabled && <button className="chip" onClick={translation.original}>{t('显示原文')}</button>}
+          </>}
+          {rankSources.length ? (
+            <a
+              className="feature-entry" title={t('排行榜')}
+              href={'/rankings' + (category ? '?category=' + encodeURIComponent(category) : '')}
+              onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
+            >
+              <FeatureIcon name="rankings" />
+              <span>{t('排行榜')}</span>
+            </a>
+          ) : null}
+          {reverseAvailable ? (
+            <a
+              className="feature-entry" title={t('图片反搜')}
+              href="/search?mode=reverse#reverse-search"
+              onClick={(event) => navigateClick(event, navigate, '/search?mode=reverse#reverse-search')}
+            >
+              <FeatureIcon name="reverse" />
+              <span>{t('图片反搜')}</span>
+            </a>
+          ) : null}
+        </div>
+      </header>
 
-      <div className="filter-row" style={{ marginBottom: 14 }} role="toolbar" aria-label={t('内容范围与媒体筛选')}>
-        <div className="segmented-tabs" style={{ marginBottom: 0 }}>
+      <div className="discovery-filters" role="group" aria-label={t('内容范围与媒体筛选')}>
+        <div className="scope-options">
           {(
             [
               ['all', '全部'],
@@ -367,7 +367,6 @@ export function DiscoverPage({
             <button
               key={val}
               type="button"
-              className={`segmented-tab ${dimension === val ? 'active' : ''}`}
               aria-pressed={dimension === val}
               onClick={() => setScope('dimension', val)}
             >
@@ -375,7 +374,7 @@ export function DiscoverPage({
             </button>
           ))}
         </div>
-        <div className="segmented-tabs" style={{ marginBottom: 0 }}>
+        <div className="scope-options">
           {(
             [
               ['all', '全部'],
@@ -388,7 +387,6 @@ export function DiscoverPage({
             <button
               key={val}
               type="button"
-              className={`segmented-tab ${media === val ? 'active' : ''}`}
               aria-pressed={media === val}
               onClick={() => setScope('media', val)}
             >
@@ -396,33 +394,17 @@ export function DiscoverPage({
             </button>
           ))}
         </div>
+        {!sitesOnly && !category && (
+          <a className="all-sites-entry"
+            href={destination(undefined, true)}
+            onClick={(event) => navigateClick(event, navigate, destination(undefined, true))}
+          >
+            {t('全部站点')} <span>{selectedSources.length}</span> <Arrow />
+          </a>
+        )}
+        {searchable.length > 0 && !sitesOnly && <span className="sr-only">{t('搜索')} · {searchable.length} {t('个站点')}</span>}
       </div>
-
-      {category ? domainNav : null}
-
-      {!sitesOnly && searchable.length ? (
-        <div className="discovery-search">
-          <SearchBox navigate={navigate} historyCategory={category} onSearch={search} />
-          <p className="muted">
-            {category
-              ? t(categoryLabels[category] ?? category)
-              : t(dimension === 'all' ? '全部' : dimension === 'twoD' ? '二次元' : '三次元')}{' '}
-            ·{' '}
-            {t(
-              media === 'all'
-                ? '全部媒体'
-                : media === 'image'
-                  ? '图片'
-                  : media === 'video'
-                    ? '视频'
-                    : media === 'voice'
-                      ? '音声'
-                      : '其他',
-            )}{' '}
-            · {searchable.length} {t('个站点')}
-          </p>
-        </div>
-      ) : null}
+      {domainNav}
 
       {status(sources.loading && !knownSources.length, sources.error)}
       {homePreferences.error ? (
@@ -435,7 +417,7 @@ export function DiscoverPage({
       ) : null}
 
       {!sitesOnly && (history.loading || history.error || visibleHistory.length > 0) ? (
-        <section className="section-block">
+        <section className="section-block continue-section">
           <div className="section-header">
             <h2>{t('继续看')}</h2>
             {visibleHistory.length > 1 ? (
@@ -452,7 +434,7 @@ export function DiscoverPage({
               href={'/history' + (scope !== domainOrder.join(',') ? '?categories=' + encodeURIComponent(scope) : '')}
               onClick={(event) => navigateClick(event, navigate, event.currentTarget.getAttribute('href')!)}
             >
-              {t('全部')}
+              {t('全部')} <Arrow />
             </a>
           </div>
           {history.error ? status(false, history.error) : null}
@@ -463,9 +445,7 @@ export function DiscoverPage({
               aria-label={t('向前浏览') + ' · ' + t('继续看')}
               onClick={() => moveHistory(-1)}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path d="M20 12H4m7-7-7 7 7 7" />
-              </svg>
+              <Arrow previous full />
             </button>
             <div
               className="continue-track"
@@ -498,8 +478,8 @@ export function DiscoverPage({
                 const progressLabel =
                   entry.page != null
                     ? `${entry.page + 1}${entry.pageCount ? '/' + entry.pageCount : ''}P`
-                    : entry.position
-                      ? `${Math.floor(entry.position)}s`
+                    : entry.position != null
+                      ? clock(entry.position)
                       : entry.chapterTitle ?? undefined;
                 return work ? (
                   <WorkCard
@@ -510,6 +490,9 @@ export function DiscoverPage({
                     openHref={href}
                     compact
                     progressLabel={progressLabel}
+                    progressFraction={entry.page != null && entry.pageCount && entry.pageCount > 0
+                      ? (entry.page + 1) / entry.pageCount
+                      : entry.position != null && entry.duration && entry.duration > 0 ? entry.position / entry.duration : undefined}
                     onRemove={() => void removeHistory(historyKey, work.title)}
                   />
                 ) : (
@@ -538,36 +521,10 @@ export function DiscoverPage({
               aria-label={t('向后浏览') + ' · ' + t('继续看')}
               onClick={() => moveHistory(1)}
             >
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
-                <path d="M4 12h16m-7-7 7 7 7-7" />
-              </svg>
+              <Arrow full />
             </button>
           </div>
         </section>
-      ) : null}
-
-      {!category ? (
-        <>
-          {!sitesOnly ? (
-            <div className="section-header all-sites-entry">
-              <h2>
-                <a
-                  href={destination(undefined, true)}
-                  onClick={(event) => navigateClick(event, navigate, destination(undefined, true))}
-                >
-                  {t('全部站点')}
-                </a>
-              </h2>
-              <a
-                href={destination(undefined, true)}
-                onClick={(event) => navigateClick(event, navigate, destination(undefined, true))}
-              >
-                {selectedSources.length} {t('个站点')}
-              </a>
-            </div>
-          ) : null}
-          {domainNav}
-        </>
       ) : null}
 
       {(category || sitesOnly) && metadataSources.length ? (
@@ -666,7 +623,7 @@ export function DiscoverPage({
                     </>
                   ) : null}
                   <a href={destination(value)} onClick={(event) => navigateClick(event, navigate, destination(value))}>
-                    {t('进入域')}
+                    {t('进入域')} <Arrow />
                   </a>
                 </div>
               </div>

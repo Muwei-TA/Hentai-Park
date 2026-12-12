@@ -84,6 +84,16 @@ function LocalImage({ page, cropMargins = false, onImageState, onUserRetry }: { 
   const [error, setError] = useState('');
   const needsCanvas = Boolean(page.transform || cropMargins);
 
+  // Readers now unmount distant pages. Drop the corresponding decoded image reference.
+  const listener = useRef(onImageState);
+  listener.current = onImageState;
+  useEffect(() => {
+    const image = imageRef.current;
+    return () => {
+      if (image) listener.current?.(page, image, false);
+    };
+  }, [page.index, page.url]);
+
   return (
     <div className="authorized-image">
       {error ? (
@@ -404,8 +414,8 @@ function OfflineReader({content}: {content: OfflineContent}) {
   }, [privateMode, saveDecodedPage]);
   // A fetched neighbour is not a read page. A page change may also precede its own decode.
   const imageState = (page: LocalPage, image: HTMLImageElement, ready: boolean) => {
-    if (!image.isConnected) return;
     if (ready) {
+      if (!image.isConnected) return;
       decoded.current.set(page.index, {url: page.url, image});
       saveDecodedPage();
     } else if (decoded.current.get(page.index)?.image === image) {

@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { navigateClick } from './app/app-context.js';
+import { useShelfScroll } from './shelf-scroll.js';
 import { t } from './i18n.js';
 import type { ApiWork, DiscoveryShelf } from './api.js';
 import {domainDimension,domainMedia,domainOrder as publicDomainOrder} from '@hentai-park/domain-model';
@@ -17,51 +19,101 @@ export function shelfHref(shelf: DiscoveryShelf) {
   return shelf.sectionIndex !== undefined ? base : shelf.feedKey ? base + '?feed=' + encodeURIComponent(shelf.feedKey) : base;
 }
 
-/** A preview keeps the source's order; its link opens the actual source feed. */
-export function ContentShelf({ shelf, renderItem, navigate, heading = true, local = false, onReachEnd }: { shelf: DiscoveryShelf; renderItem: (work: ApiWork) => ReactNode; navigate: (url: string) => void; heading?: boolean; local?: boolean; onReachEnd?: () => void }) {
-  const track = useRef<HTMLDivElement>(null);
+/** Keep source order and render keyed cards as direct scroll targets. */
+export function ContentShelf({
+  shelf, renderItem, navigate, heading = true, local = false, onReachEnd,
+}: {
+  shelf: DiscoveryShelf;
+  renderItem: (work: ApiWork) => ReactNode;
+  navigate: (url: string) => void;
+  heading?: boolean;
+  local?: boolean;
+  onReachEnd?: () => void;
+}) {
   const tail = useRef<HTMLDivElement>(null);
   const [showBlocked, setShowBlocked] = useState(false);
-  const [scrollable, setScrollable] = useState(false);
-  const [edges, setEdges] = useState({start:true,end:true});
   const items = showBlocked ? shelf.items : shelf.items.filter(work => !work.blocked);
+  const canObserve = typeof IntersectionObserver !== 'undefined';
   useEffect(() => {
-    if (!tail.current || !onReachEnd) return;
-    const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting)) { observer.disconnect(); onReachEnd(); } });
+    if (!tail.current || !onReachEnd || !canObserve) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        onReachEnd();
+      }
+    });
     observer.observe(tail.current);
     return () => observer.disconnect();
-  }, [onReachEnd]);
-  useEffect(() => {
-    const element = track.current;
-    if (!element) return;
-    const cover = element.querySelector<HTMLElement>('.cover');
-    const card = element.querySelector<HTMLElement>('.work-card');
-    const update = () => {
-      setScrollable(element.scrollWidth > element.clientWidth + 2);
-      setEdges({start:Math.abs(element.scrollLeft)<2,end:Math.abs(element.scrollLeft)+element.clientWidth>=element.scrollWidth-2});
-      const target = cover && cover.getBoundingClientRect().height > 0 ? cover : card;
-      if (target && element.parentElement) {
-        const bounds = target.getBoundingClientRect();
-        element.parentElement.style.setProperty('--shelf-control-center', `${bounds.top + bounds.height / 2 - element.parentElement.getBoundingClientRect().top}px`);
-      }
-    };
-    const observer = new ResizeObserver(update); observer.observe(element); if (cover) observer.observe(cover); if (card) observer.observe(card); update();
-    element.addEventListener('scroll',update,{passive:true});
-    return () => { observer.disconnect(); element.removeEventListener('scroll',update); };
-  }, [items.length]);
-  const move = (direction: number) => {
-    const element = track.current;
-    if (element) element.scrollBy({ left: direction * (getComputedStyle(element).direction === 'rtl' ? -1 : 1) * element.clientWidth * .85, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
-  };
+  }, [canObserve, onReachEnd, items.length]);
+  const { track, edges, move } = useShelfScroll<HTMLDivElement>(
+    JSON.stringify([shelf.source, items[0]?.workId, items.length]), 'covers',
+  );
   const href = shelfHref(shelf);
-  return <section className="content-shelf" tabIndex={-1} id={shelf.sectionIndex === undefined ? undefined : 'section-' + shelf.source + '-' + shelf.sectionIndex} aria-label={shelf.title}>
-    <div className="section-header">
-      <div>{heading ? <h3>{shelf.title}</h3> : null}</div>
-      <div className="shelf-actions">{scrollable ? <><button className="chip shelf-arrow" aria-label={t('向前浏览') + ' · ' + shelf.title} disabled={edges.start} onClick={() => move(-1)}><Arrow previous /></button><button className="chip shelf-arrow" aria-label={t('向后浏览') + ' · ' + shelf.title} disabled={edges.end} onClick={() => move(1)}><Arrow /></button></> : null}{!local ? <a className="shelf-entry-link" href={href} onClick={event => { if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { event.preventDefault(); navigate(href); } }}>{shelf.sectionIndex !== undefined || !shelf.feedKey ? t('进入站点') : t('查看完整列表')}<span className="desktop-link-arrow" aria-hidden="true"><Arrow /></span></a> : null}</div>
-    </div>
-    {shelf.items.some(work => work.blocked) ? <button className="chip" aria-pressed={showBlocked} onClick={() => setShowBlocked(value => !value)}>{showBlocked ? t('应用屏蔽规则') : t('临时显示原始结果')}</button> : null}
-    {items.length ? <div className={'shelf-carousel'+(scrollable?' is-scrollable':'')}><button className="shelf-side shelf-side-start" aria-label={t('向前浏览')+' · '+shelf.title} disabled={edges.start} onClick={()=>move(-1)}><Arrow previous full /></button><div className={'shelf-track shelf-' + (items[0]?.mediaKind ?? 'comic')} ref={track} tabIndex={0} role="region" aria-label={shelf.title + ' · ' + t('横向浏览')} onKeyDown={event => { if (event.target !== event.currentTarget) return; if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') { event.preventDefault(); move((event.key === 'ArrowRight' ? 1 : -1) * (getComputedStyle(event.currentTarget).direction === 'rtl' ? -1 : 1)); } }}>{items.map(work => <div className="shelf-item" key={JSON.stringify([work.source, work.workId])}>{renderItem(work)}</div>)}{onReachEnd ? <div ref={tail} className="shelf-tail" aria-hidden="true" /> : null}</div><button className="shelf-side shelf-side-end" aria-label={t('向后浏览')+' · '+shelf.title} disabled={edges.end} onClick={()=>move(1)}><Arrow full /></button></div> : <p role="status">{shelf.items.length ? t('结果已被屏蔽规则过滤。') : t('此分区暂无内容')}</p>}
-  </section>;
+  return (
+    <section
+      className="content-shelf"
+      tabIndex={-1}
+      id={shelf.sectionIndex === undefined ? undefined : 'section-' + shelf.source + '-' + shelf.sectionIndex}
+      aria-label={shelf.title}
+    >
+      {heading || !local ? (
+        <div className="section-header">
+          {heading && <h3>{shelf.title}</h3>}
+          {!local && (
+            <div className="shelf-actions">
+              <a className="shelf-entry-link" href={href} onClick={event => navigateClick(event, navigate, href)}>
+                {shelf.sectionIndex !== undefined || !shelf.feedKey ? t('进入站点') : t('查看完整列表')}
+                <span className="desktop-link-arrow" aria-hidden="true"><Arrow /></span>
+              </a>
+            </div>
+          )}
+        </div>
+      ) : null}
+      {shelf.items.some(work => work.blocked) && (
+        <button className="chip" aria-pressed={showBlocked} onClick={() => setShowBlocked(value => !value)}>
+          {showBlocked ? t('应用屏蔽规则') : t('临时显示原始结果')}
+        </button>
+      )}
+      {items.length ? (
+        <div className={'shelf-carousel' + (edges.scrollable ? ' is-scrollable' : '')}>
+          <button
+            className="shelf-side shelf-side-start"
+            aria-label={t('向前浏览') + ' · ' + shelf.title}
+            disabled={edges.start}
+            onClick={() => move(-1)}
+          ><Arrow previous full /></button>
+          <div
+            className={'shelf-track shelf-' + (items[0]?.mediaKind ?? 'comic')}
+            ref={track}
+            tabIndex={0}
+            role="region"
+            aria-label={shelf.title + ' · ' + t('横向浏览')}
+            onKeyDown={event => {
+              if (event.target !== event.currentTarget || (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft')) return;
+              event.preventDefault();
+              const direction = getComputedStyle(event.currentTarget).direction === 'rtl' ? -1 : 1;
+              move((event.key === 'ArrowRight' ? 1 : -1) * direction);
+            }}
+          >
+            {items.map(work => (
+              <Fragment key={JSON.stringify([work.source, work.workId])}>{renderItem(work)}</Fragment>
+            ))}
+            {onReachEnd && (canObserve
+              ? <div ref={tail} className="shelf-tail" aria-hidden="true" />
+              : <button className="chip" onClick={onReachEnd}>{t('加载更多作品')}</button>)}
+          </div>
+          <button
+            className="shelf-side shelf-side-end"
+            aria-label={t('向后浏览') + ' · ' + shelf.title}
+            disabled={edges.end}
+            onClick={() => move(1)}
+          ><Arrow full /></button>
+        </div>
+      ) : (
+        <p role="status">{shelf.items.length ? t('结果已被屏蔽规则过滤。') : t('此分区暂无内容')}</p>
+      )}
+    </section>
+  );
 }
 export function Arrow({ previous = false, full = false }: { previous?: boolean; full?: boolean }) { return <svg className={previous ? 'arrow previous' : 'arrow'} width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d={full ? "M5 12h14m-7-7 7 7-7 7" : "m9 5 7 7-7 7"} /></svg>; }
 
@@ -69,7 +121,18 @@ export function FeatureIcon({ name }: { name: 'rankings' | 'reverse' }) {
   return <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{name === 'rankings' ? <><path d="M4 21V11h5v10M9 21V5h6v16M15 21v-7h5v7M2 21h20"/><path d="m11 2 1-1 1 1"/></> : <><rect x="3" y="3" width="14" height="14" rx="3"/><circle cx="7.5" cy="7.5" r="1"/><path d="m4 14 4-4 3 3 2-2"/><circle cx="16" cy="16" r="4"/><path d="m19 19 3 3"/></>}</svg>;
 }
 
-export function NavigationIcon({ name }: { name: string }) {
-  const paths: Record<string, string> = { '/discover': 'm3 10 9-7 9 7v10H3Z M9 20v-7h6v7', '/search': 'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14 M15 15l6 6', '/library': 'M4 3v18 M9 3v18 M14 3v18 M18 3l4 17', '/downloads': 'M12 3v12 m-5-5 5 5 5-5 M4 17v4h16v-4', '/subscriptions': 'M5 3h14v18l-7-4-7 4Z', '/settings': 'M4 6h16 M4 12h16 M4 18h16 M8 3v6 M16 9v6 M10 15v6', '/sources': 'M3 4h18v16H3Z M3 9h18 M8 9v11' };
-  return <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name] ?? paths['/discover']} /></svg>;
+export function NavigationIcon({ name, className }: { name: string; className?: string }) {
+  const paths: Record<string, string> = {
+    '/discover': 'M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0Z M16.5 7.5l-2.7 6.3-6.3 2.7 2.7-6.3Z',
+    '/search': 'M10 3a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15 M15.5 16l5 5',
+    '/sites': 'M3 3h7v7H3Z M14 3h7v7h-7Z M3 14h7v7H3Z M14 14h7v7h-7Z',
+    '/tavern': 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z M7 10h10 M7 14h5',
+    '/library': 'M4 3h5v18H4Z M12 3v18 M16 4l5 16',
+    '/history': 'M3 11a9 9 0 1 1 2 7 M3 5v6h6 M12 7v5l4 2',
+    '/downloads': 'M12 3v12m-5-5 5 5 5-5 M4 16v3q0 2 2 2h12q2 0 2-2v-3',
+    '/subscriptions': 'M4 17h16l-2-4V9a6 6 0 0 0-12 0v4Z M10 20q2 3 4 0',
+    '/settings': 'M4 6h5m4 0h7 M4 12h9m4 0h3 M4 18h2m4 0h10 M9 4h4v4H9Z M13 10h4v4h-4Z M6 16h4v4H6Z',
+    '/sources': 'M12 2 2 7l10 5 10-5Z M2 12l10 5 10-5 M2 17l10 5 10-5',
+  };
+  return <svg className={className} width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name] ?? paths['/discover']} /></svg>;
 }

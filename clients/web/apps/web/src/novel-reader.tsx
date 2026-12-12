@@ -2,7 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom';
 import { confirmAction, showToast } from '@hentai-park/design-system';
 import { request } from './api.js';
-import { t } from './i18n.js';
+import { t, useLanguage } from './i18n.js';
+import { lowerBound } from './reader-geometry.js';
+import { ReaderProgress, useReadingRange } from './reader-progress.js';
 import { SelectedTextTranslation, TranslateText } from './language-tools.js';
 import { novelSpeechPosition, novelSpeechSegment, safeTextOffset as safeOffset, validNovelSpeechRate } from './novel-speech.js';
 import { usePreferences, useWakeLock } from './preferences.js';
@@ -93,6 +95,7 @@ function renderHighlightedParagraph(
 
 export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelReaderProps) {
   const chrome = useReadingChrome();
+  const language = useLanguage();
   const panel = useRef<HTMLDivElement>(null);
   const panelFocus = useRef<HTMLElement | null>(null);
   const panelSelection = useRef<{ offset: number; endOffset: number; quote: string } | undefined>(undefined);
@@ -109,12 +112,9 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
 
   useWakeLock(p.novelKeepScreenOn === true);
 
-  useEffect(() => {
-    if (prefs.ready) {
-      setSize(Number(p.novelFontSize));
-      setTheme(String(p.novelTheme));
-    }
-  }, [prefs.ready, p.novelFontSize, p.novelTheme]);
+  const { range: fontSizeRange } = useReadingRange(Number(p.novelFontSize), next => void prefs.save({ novelFontSize: next }));
+  const size = fontSizeRange.value;
+  const theme = String(p.novelTheme);
 
   const paragraphs = useMemo(
     () => reader.paragraphs ?? (reader.content ? [reader.content] : []),
@@ -132,6 +132,11 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   }, [paragraphs]);
 
   const root = useRef<HTMLElement | null>(null);
+  const paragraphNodes = useRef<Array<HTMLParagraphElement | null>>([]);
+  const paragraphAt = useCallback(
+    (offset: number) => Math.max(0, lowerBound(offsets.length, index => offsets[index]! > offset) - 1),
+    [offsets],
+  );
   const save = useRef(onOffsetChange);
   const current = useRef(safeOffset(body, initialOffset));
   const restoring = useRef(true);
@@ -139,36 +144,18 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   save.current = onOffsetChange;
 
   const [noticeTarget, setNoticeTarget] = useState<'controls' | 'notes'>('controls');
-  const [size, setSize] = useState(22);
-  const [theme, setTheme] = useState('paper');
   const [notes, setNotes] = useState<Note[]>([]);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [noteText, setNoteText] = useState('');
   const [speaking, setSpeaking] = useState(false);
-  const [speechRate, setSpeechRate] = useState(1);
+  const [draftRate, setDraftRate] = useState<number>();
+  const speechRate = draftRate ?? (validNovelSpeechRate(p.novelSpeechRate) ? p.novelSpeechRate : 1);
   const [rateBusy, setRateBusy] = useState(false);
-  const [settingsReady, setSettingsReady] = useState(false);
-  const settingsVersion = useRef<number | undefined>(undefined);
   const speechActive = useRef(false);
   const manualScroll = useRef(false);
   const speechDirty = useRef(false);
   const speechTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-
-  useEffect(() => {
-    const abort = new AbortController();
-    void request<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings', { signal: abort.signal })
-      .then((value) => {
-        if (abort.signal.aborted) return;
-        settingsVersion.current = value.version;
-        setSpeechRate(validNovelSpeechRate(value.settings.novelSpeechRate) ? value.settings.novelSpeechRate : 1);
-        setSettingsReady(true);
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) setNotice(t('朗读设置读取失败，请刷新后重试。'));
-      });
-    return () => abort.abort();
-  }, []);
 
   const path = '/api/v1/novel-notes/' + [reader.source, reader.workId, reader.chapterId].map(encodeURIComponent).join('/');
   const refresh = useCallback(
@@ -196,9 +183,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
       manualScroll.current = false;
       const value = safeOffset(body, offset);
       current.current = value;
-      let index = offsets.findLastIndex((at) => at <= value);
-      if (index < 0) index = 0;
-      const paragraph = root.current?.querySelector<HTMLElement>('[data-paragraph="' + index + '"]');
+      const paragraph = paragraphNodes.current[paragraphAt(value)];
       if (!paragraph) return;
       if (paged && viewport.current) {
         const view = viewport.current;
@@ -212,35 +197,30 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
         paragraph.scrollIntoView({ block: 'start' });
       }
     },
-    [body, offsets, paged],
+    [body, paragraphAt, paged],
   );
+
+  useLayoutEffect(() => {
+    if (!restoring.current && !paged && current.current > 0) locate(current.current);
+  }, [size, locate, paged]);
 
   useEffect(() => {
     restoring.current = true;
     current.current = safeOffset(body, initialOffset);
     const frame = requestAnimationFrame(() => {
-      locate(current.current);
+      if (current.current > 0 || paged) locate(current.current);
       restoring.current = false;
     });
     return () => cancelAnimationFrame(frame);
-  }, [reader.source, reader.workId, reader.chapterId, body, locate]);
+  }, [reader.source, reader.workId, reader.chapterId, body, locate, paged]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let dirty = false;
     const sample = () => {
-      const candidates = Array.from(root.current?.querySelectorAll<HTMLElement>('[data-paragraph]') ?? []);
-      if (paged || !manualScroll.current || speechActive.current || restoring.current || document.hidden || !candidates.length) return;
-      let left = 0;
-      let right = candidates.length;
-      while (left < right) {
-        const mid = Math.floor((left + right) / 2);
-        if (candidates[mid]!.getBoundingClientRect().bottom <= 100) left = mid + 1;
-        else right = mid;
-      }
-      const pNode = candidates[Math.min(left, candidates.length - 1)]!;
-      const index = Number(pNode.dataset.paragraph);
-      const next = safeOffset(body, offsets[index] ?? 0);
+      if (paged || !manualScroll.current || speechActive.current || restoring.current || document.hidden || !offsets.length) return;
+      const first = lowerBound(offsets.length, i => (paragraphNodes.current[i]?.getBoundingClientRect().bottom ?? Infinity) > 100);
+      const next = safeOffset(body, offsets[Math.min(first, offsets.length - 1)] ?? 0);
       if (next !== current.current) {
         current.current = next;
         setPosition((old) => ({ ...old, offset: next }));
@@ -330,14 +310,9 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
       const stride = view.clientWidth + 32;
       const page = Math.round(view.scrollLeft / stride);
       const pages = Math.max(1, Math.ceil((view.scrollWidth + 32) / stride));
-      let value = current.current;
       const left = view.getBoundingClientRect().left;
-      for (const paragraph of root.current?.querySelectorAll<HTMLElement>('[data-paragraph]') ?? []) {
-        if (paragraph.getBoundingClientRect().right >= left + 1) {
-          value = safeOffset(body, offsets[Number(paragraph.dataset.paragraph)] ?? 0);
-          break;
-        }
-      }
+      const first = lowerBound(offsets.length, i => (paragraphNodes.current[i]?.getBoundingClientRect().right ?? Infinity) >= left + 1);
+      const value = safeOffset(body, offsets[first] ?? current.current);
       setPosition({ page, pages, offset: value });
       if (manualScroll.current && !restoring.current && value !== current.current) {
         current.current = value;
@@ -396,7 +371,8 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (
-        event.defaultPrevented ||
+        event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || document.hidden ||
+        document.querySelector('dialog[open]') ||
         (event.target instanceof Element && event.target.closest('input,textarea,select,button,a,[contenteditable],dialog'))
       ) {
         return;
@@ -601,26 +577,14 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   };
 
   const saveRate = async () => {
+    if (!prefs.ready || rateBusy) return;
     setNoticeTarget('controls');
-    if (!validNovelSpeechRate(speechRate) || settingsVersion.current === undefined) return;
     setRateBusy(true);
-    try {
-      const result = await request<{ version: number }>('/api/v1/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({ settings: { novelSpeechRate: speechRate }, version: settingsVersion.current, requestKey: crypto.randomUUID() }),
-      });
-      settingsVersion.current = result.version;
-      setNotice(t('朗读速度已保存。'));
-    } catch {
-      try {
-        settingsVersion.current = (await request<{ version: number }>('/api/v1/settings')).version;
-      } catch {
-        /* ignore */
-      }
-      setNotice(t('朗读速度保存失败，当前选择已保留，请重试。'));
-    } finally {
-      if (alive.current) setRateBusy(false);
-    }
+    const saved = await prefs.save({ novelSpeechRate: speechRate }).catch(() => false);
+    if (!alive.current) return;
+    if (saved) setDraftRate(undefined);
+    setNotice(saved ? t('朗读速度已保存。') : t('朗读速度保存失败，当前选择已保留，请重试。'));
+    setRateBusy(false);
   };
 
   const colors =
@@ -655,12 +619,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
               type="range"
               min="12"
               max="42"
-              value={size}
-              onChange={(e) => {
-                setSize(Number(e.target.value));
-                void prefs.save({ novelFontSize: Number(e.target.value) });
-                requestAnimationFrame(() => locate(current.current));
-              }}
+              {...fontSizeRange}
             />
             <span>{size}px</span>
           </label>
@@ -668,10 +627,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
             {t('阅读主题 ')}
             <select
               value={theme}
-              onChange={(e) => {
-                setTheme(e.target.value);
-                void prefs.save({ novelTheme: e.target.value });
-              }}
+              onChange={e => void prefs.save({ novelTheme: e.target.value })}
             >
               <option value="white">{t('纸白')}</option>
               <option value="paper">{t('暖纸')}</option>
@@ -704,16 +660,16 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
                   max="2"
                   step="0.1"
                   value={speechRate}
-                  disabled={!settingsReady || rateBusy}
+                  disabled={!prefs.ready || rateBusy}
                   onChange={(event) => {
                     stopSpeech();
-                    setSpeechRate(Number(event.target.value));
+                    setDraftRate(Number(event.target.value));
                   }}
                 />
                 <output>{speechRate.toFixed(1)}×</output>
               </span>
             </label>
-            <button className="chip" disabled={!settingsReady || rateBusy} onClick={() => void saveRate()}>
+            <button className="chip" disabled={!prefs.ready || rateBusy} onClick={() => void saveRate()}>
               {t('保存朗读速度')}
             </button>
             <button className="chip" onClick={speak}>
@@ -748,38 +704,34 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
   const percent = Math.round((position.offset / Math.max(1, body.length)) * 100);
   const pageTools = (
     <div ref={paginationNav} className="reader-floating-bar">
-      <div className="reader-seek-row">
-        <button className="chip" disabled={paged && position.page === 0} onClick={() => turn(-1)}>
-          {t('上一页')}
-        </button>
-        <input
-          type="range"
-          aria-label={t('阅读进度跳转')}
-          min={0}
-          max={paged ? Math.max(1, position.pages - 1) : 100}
-          value={paged ? position.page : percent}
-          onChange={(e) => {
-            const val = Number(e.target.value);
-            if (paged && viewport.current) {
-              const stride = viewport.current.clientWidth + 32;
-              viewport.current.scrollTo({ left: val * stride, behavior: 'instant' });
-            } else {
-              const nextOffset = Math.round((val / 100) * body.length);
-              locate(nextOffset);
-              save.current(nextOffset);
-              setPosition((old) => ({ ...old, offset: nextOffset }));
-            }
-          }}
-        />
-        <span>{paged ? `${position.page + 1} / ${position.pages}` : `${percent}%`}</span>
-        <button className="chip" disabled={paged && position.page >= position.pages - 1} onClick={() => turn(1)}>
-          {t('下一页')}
-        </button>
-      </div>
+      <ReaderProgress
+        label={t('阅读进度跳转')}
+        min={paged ? 1 : 0}
+        max={paged ? position.pages : 100}
+        value={paged ? position.page + 1 : percent}
+        percent={!paged}
+        atStart={paged && position.page === 0}
+        atEnd={paged && position.page >= position.pages - 1}
+        turn={turn}
+        seek={target => {
+          if (paged && viewport.current) {
+            manualScroll.current = true;
+            const stride = viewport.current.clientWidth + 32;
+            viewport.current.scrollTo({ left: (target - 1) * stride, behavior: 'instant' });
+            // The debounced scroll sample will resolve the text offset after movement stops.
+            setPosition(old => ({ ...old, page: target - 1 }));
+          } else {
+            const nextOffset = safeOffset(body, Math.round((target / 100) * body.length));
+            locate(nextOffset);
+            save.current(nextOffset);
+            setPosition(old => ({ ...old, offset: nextOffset }));
+          }
+        }}
+      />
     </div>
   );
 
-  const translatedParagraph = Math.max(0, offsets.findLastIndex((offset) => offset <= position.offset));
+  const translatedParagraph = paragraphAt(position.offset);
   const noteTools = (
     <>
       {p.autoTranslateContent && !bilingualAll ? (
@@ -793,7 +745,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           )}
         </section>
       ) : null}
-      <details className="settings-panel novel-notes" style={{ marginTop: 32, color: 'inherit', background: 'transparent' }}>
+      <details className="settings-panel novel-notes">
         <summary>
           {t('书签与标注（')}
           {notes.length}）
@@ -839,6 +791,30 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
     </>
   );
 
+  // Progress, speech and selection updates should not reconcile every paragraph and mark.
+  const textNodes = useMemo(() => paragraphs.map((paragraph, index) => (
+    <div key={index}>
+      <p
+        ref={node => { paragraphNodes.current[index] = node; }}
+        data-paragraph={index}
+        style={{
+          whiteSpace: 'pre-wrap',
+          margin: `0 0 ${p.novelParagraphGap}px`,
+          textIndent: p.novelIndent ? '2em' : 0,
+        }}
+      >
+        {renderHighlightedParagraph(paragraph, offsets[index] ?? 0, notes, (note) => {
+          showToast(note.note ? `${t('标注')}：${note.note}` : t('已高亮标注'));
+        })}
+      </p>
+      {bilingualAll && p.contentTranslationEnabled && paragraph.trim() ? (
+        <div className="novel-inline-translation">
+          <TranslateText text={paragraph} requested />
+        </div>
+      ) : null}
+    </div>
+  )), [paragraphs, offsets, notes, bilingualAll, p.contentTranslationEnabled, p.novelParagraphGap, p.novelIndent, language]);
+
   return (
     <section
       className={'novel-reader' + (chrome.mobile ? ' novel-reader-mobile' : '')}
@@ -854,14 +830,14 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
       aria-label={t('小说阅读器')}
     >
       {chrome.mobile ? null : (
-        <>
-          {settingTools}
+        <div className="novel-reader-head">
           {p.novelShowStatus ? (
             <p className="novel-reading-status" role="status">
               {paged ? position.page + 1 + ' / ' + position.pages : percent + '%'}
             </p>
           ) : null}
-        </>
+          {settingTools}
+        </div>
       )}
 
       <div
@@ -880,6 +856,10 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           if (p.novelTapToPage && fraction < 0.25) turn(-1);
           else if (p.novelTapToPage && fraction > 0.75) turn(1);
           else if (chrome.mobile) chrome.toggle();
+          else {
+            const tools = event.currentTarget.closest('.novel-reader')?.querySelector<HTMLDetailsElement>('details.reader-tools');
+            if (tools) tools.open = !tools.open;
+          }
         }}
       >
         <article
@@ -905,27 +885,7 @@ export function NovelReader({ reader, initialOffset, onOffsetChange }: NovelRead
           }}
         >
           <h1 style={{ fontSize: chrome.mobile ? 24 : '1.5em', lineHeight: 1.4 }}>{reader.title}</h1>
-          {paragraphs.map((paragraph, index) => (
-            <div key={index}>
-              <p
-                data-paragraph={index}
-                style={{
-                  whiteSpace: 'pre-wrap',
-                  margin: `0 0 ${p.novelParagraphGap}px`,
-                  textIndent: p.novelIndent ? '2em' : 0,
-                }}
-              >
-                {renderHighlightedParagraph(paragraph, offsets[index] ?? 0, notes, (note) => {
-                  showToast(note.note ? `${t('标注')}：${note.note}` : t('已高亮标注'));
-                })}
-              </p>
-              {bilingualAll && p.contentTranslationEnabled && paragraph.trim() ? (
-                <div className="novel-inline-translation">
-                  <TranslateText text={paragraph} requested />
-                </div>
-              ) : null}
-            </div>
-          ))}
+          {textNodes}
           {!chrome.mobile ? <SelectedTextTranslation /> : null}
         </article>
       </div>

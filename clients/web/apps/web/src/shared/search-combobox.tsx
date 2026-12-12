@@ -158,7 +158,19 @@ export function SearchBox({
     focused && !composing && (resolved.length > 0 || suggestions.length > 0 || (!value.trim() && historyItems.length > 0));
 
   return (
-    <div ref={wrapRef} className="search-combobox-wrap">
+    <div
+      ref={wrapRef}
+      className="search-combobox-wrap"
+      onKeyDown={event => {
+        if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+        setFocused(false);
+        const tools = event.currentTarget.querySelector<HTMLDetailsElement>('.search-tools');
+        if (tools?.open) { tools.open = false; tools.querySelector('summary')?.focus(); }
+      }}
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+      }}
+    >
       <form
         className="search-box"
         role="search"
@@ -168,34 +180,40 @@ export function SearchBox({
           commitSearch(value);
         }}
       >
-        <NavigationIcon name="/search" />
-        <input
-          value={value}
-          onFocus={() => setFocused(true)}
-          onCompositionStart={() => setComposing(true)}
-          onCompositionEnd={() => setComposing(false)}
-          onChange={(event) => setValue(event.target.value)}
-          placeholder={t('搜索作品、标签或番号')}
-          aria-label={t('搜索关键词')}
-          autoComplete="off"
-        />
-        {value ? (
-          <button
-            type="button"
-            className="chip ghost-button"
-            aria-label={t('清除输入')}
-            onClick={() => {
-              setValue('');
-              setSuggestions([]);
-              setResolved([]);
-            }}
-          >
-            ×
+        <div className="search-field">
+          <a href="/search" className="search-destination" aria-label={t('全局搜索')} title={t('全局搜索')} onClick={event => navigateClick(event, navigate, '/search')}>
+            <NavigationIcon name="/search" />
+          </a>
+          <input
+            id={inSearch ? 'keyword' : undefined}
+            autoFocus={inSearch && location.hash === '#keyword'}
+            value={value}
+            onFocus={() => setFocused(true)}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
+            onChange={(event) => setValue(event.target.value)}
+            placeholder={t('搜索作品、标签或番号')}
+            aria-label={t('搜索关键词')}
+            autoComplete="off"
+          />
+          {value ? (
+            <button
+              type="button"
+              className="chip ghost-button"
+              aria-label={t('清除输入')}
+              onClick={() => {
+                setValue('');
+                setSuggestions([]);
+                setResolved([]);
+              }}
+            >
+              ×
+            </button>
+          ) : null}
+          <button className="primary-link" type="submit">
+            {t('搜索')}
           </button>
-        ) : null}
-        <button className="primary-link" type="submit">
-          {t('搜索')}
-        </button>
+        </div>
         <SearchTools
           keyword={composing ? '' : value}
           source={effectiveSource}

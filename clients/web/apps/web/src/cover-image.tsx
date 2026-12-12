@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api, directImageUrl, mediaUrl, type MediaTokenRequest } from './api.js';
 import { useSharedState } from './native.js';
 import { t } from './i18n.js';
@@ -10,10 +10,6 @@ const refreshKey = 'hp:cover-refresh';
 let coverRevision = '';
 try { coverRevision = localStorage.getItem(refreshKey) ?? ''; } catch { /* 无持久存储时仅刷新当前页面。 */ }
 const versionListeners = new Set<() => void>();
-
-export function configureCoverCache(_mb: number) {
-  /* Server-side partitioned LRU + native HTTP ETag/Cache-Control now manages cover storage without JS Blob duplication. */
-}
 
 export function clearCoverImages(_source?: string) {
   cacheVersion++;
@@ -39,6 +35,32 @@ if (typeof window !== 'undefined') {
   });
 }
 
+// Native lazy loading eagerly fetches clipped siblings in horizontal scrollers.
+// Observe all cards with the same observer and release each one after first exposure.
+const waitingCards = new WeakMap<Element, () => void>();
+let cardObserver: IntersectionObserver | undefined;
+export function useImageVisibility<Frame extends HTMLElement = HTMLDivElement>(defer: boolean) {
+  const frame = useRef<Frame>(null);
+  const [seen, setSeen] = useState(false);
+  const pending = defer && !seen && typeof IntersectionObserver !== 'undefined';
+  useEffect(() => {
+    const element = frame.current;
+    if (!element || !pending) return;
+    cardObserver ??= new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.01) waitingCards.get(entry.target)?.();
+      }
+    }, { threshold: 0.01 });
+    waitingCards.set(element, () => setSeen(true));
+    cardObserver.observe(element);
+    return () => {
+      waitingCards.delete(element);
+      cardObserver?.unobserve(element);
+    };
+  }, [pending]);
+  return { frame, ready: !pending };
+}
+
 /**
  * 1-RTT Image Component: uses deterministic `/api/v1/media/direct/:authorizationId` directly in `<img>`
  * (zero `POST /api/v1/media/tokens` preflight storm, zero JS ReadableStream/Blob duplication, native HTTP cache).
@@ -49,7 +71,7 @@ export function CoverImage({
   alt,
   className = '',
   retryLabel = t('重试图片'),
-  scope: _scope = 'transient',
+  scope = 'transient',
   eager = false,
   allowUnblur = false,
   openOnError = false,
@@ -64,12 +86,15 @@ export function CoverImage({
   openOnError?: boolean;
 }) {
   const shared = useSharedState();
+  const { frame, ready } = useImageVisibility(!eager && scope === 'cards');
   const direct = directImageUrl(authorization);
   const [attempt, setAttempt] = useState(0);
   const [fallbackToken, setFallbackToken] = useState<string>();
   const [error, setError] = useState<string>();
   const [unblurred, setUnblurred] = useState(false);
-  const [, setBuster] = useState(cacheVersion);
+  const [version, setBuster] = useState(cacheVersion);
+
+  useEffect(() => setUnblurred(false), [shared.coverBlur, authorization.authorizationId, authorization.resourceKey]);
 
   useEffect(() => {
     const listener = () => setBuster(cacheVersion);
@@ -82,7 +107,7 @@ export function CoverImage({
   useEffect(() => {
     setError(undefined);
     setFallbackToken(undefined);
-    if (direct) return;
+    if (!ready || direct) return;
     const abort = new AbortController();
     void api
       .mediaToken(authorization, abort.signal)
@@ -95,7 +120,7 @@ export function CoverImage({
         }
       });
     return () => abort.abort();
-  }, [direct, authorization.authorizationId, authorization.resourceKey, attempt]);
+  }, [ready, direct, authorization.source, authorization.authorizationId, authorization.resourceKey, attempt, version]);
 
   const base = direct ?? (fallbackToken ? mediaUrl(fallbackToken) : undefined);
   let resolvedSrc = base;
@@ -108,8 +133,9 @@ export function CoverImage({
 
   return (
     <div
+      ref={frame}
       className={'authorized-image ' + className}
-      data-unblurred={unblurred ? 'true' : undefined}
+      data-unblurred={shared.coverBlur && unblurred ? 'true' : undefined}
     >
       {error ? (
         <div className="image-error" role="status">
@@ -128,7 +154,7 @@ export function CoverImage({
           </button>
           {openOnError && resolvedSrc ? <a href={resolvedSrc} target="_blank" rel="noreferrer">{t('查看图片')}</a> : null}
         </div>
-      ) : resolvedSrc ? (
+      ) : ready && resolvedSrc ? (
         <>
           <img
             src={resolvedSrc}

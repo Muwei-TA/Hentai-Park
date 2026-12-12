@@ -1,7 +1,7 @@
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useContext, useEffect, useState, type CSSProperties } from 'react';
 import { AdaptiveSheet, StatusMessage, confirmAction } from '@hentai-park/design-system';
 import { allPages, api, ApiError, request, requestErrorMessage, type DownloadTask } from '../api.js';
-import { navigateClick } from '../app/app-context.js';
+import { navigateClick, SourceNames } from '../app/app-context.js';
 import { mediaLabels } from '../browse-ui.js';
 import { DownloadExtras, ImportComic } from '../data-controls.js';
 import { CoverImage } from '../cover-image.js';
@@ -90,7 +90,7 @@ export function DownloadsPage({ navigate, active }: { navigate: (url: string) =>
   const prefs = usePreferences();
   const grid = prefs.settings.downloadDisplay === 'grid';
   const version = useServerVersion();
-  const telemetry = useDownloadTelemetry();
+  const telemetry = useDownloadTelemetry(active);
   const [reload, setReload] = useState(0);
   const [pdfExport, setPdfExport] = useState<string>();
   const [lineTask, setLineTask] = useState<DownloadTask>();
@@ -119,8 +119,8 @@ export function DownloadsPage({ navigate, active }: { navigate: (url: string) =>
       : task;
   });
 
-  const sourceState = useAsync(() => allPages(api.sources), [version], undefined, { cacheKey: 'source-catalog' });
-  const sourceLabel = (id: string) => String(sourceState.data?.find((item) => item.source === id)?.manifest?.name ?? id);
+  const sourceNames = useContext(SourceNames);
+  const sourceLabel = (id: string) => sourceNames[id] ?? id;
 
   const params = new URLSearchParams(window.location.search);
   const query = params.get('q') ?? '';

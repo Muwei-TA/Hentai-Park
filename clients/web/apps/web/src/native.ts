@@ -3,7 +3,6 @@ import type { LibraryEntry } from './api.js';
 import { downloadTaskId } from '@hentai-park/domain-model';
 
 export type ProgressState = { position: number; duration?: number; page?: number; updatedAt: number };
-export type DownloadState = { key: string; status: string; updatedAt: number };
 export type DownloadTelemetrySample = {
   taskId: string;
   status?: string;
@@ -15,11 +14,10 @@ export type DownloadTelemetrySample = {
 export type SharedState = {
   collections: Record<string, LibraryEntry>;
   collectionsReady: boolean;
-  downloads: Record<string, DownloadState>;
-  progress: Record<string, ProgressState>;
+  completedWorks: ReadonlySet<string>;
+  pendingDownloads: number;
   incognito: boolean | undefined;
   coverBlur: boolean;
-  blockedWords: string[];
   notificationsEnabled: boolean;
 };
 export type DownloadIdentity = { source: string; workId: string; chapterId: string; variant?: string };
@@ -29,11 +27,10 @@ const CHANNEL_NAME = 'hentai-park-web';
 const initialState: SharedState = {
   collections: {},
   collectionsReady: false,
-  downloads: {},
-  progress: {},
+  completedWorks: new Set(),
+  pendingDownloads: 0,
   incognito: undefined,
   coverBlur: false,
-  blockedWords: [],
   notificationsEnabled: false,
 };
 
@@ -86,9 +83,10 @@ if (typeof window !== 'undefined') {
     telemetryListeners.forEach((fn) => fn());
   });
 }
-export function useDownloadTelemetry() {
+export function useDownloadTelemetry(active = true) {
   return useSyncExternalStore(
     (listener) => {
+      if (!active) return () => {};
       telemetryListeners.add(listener);
       return () => telemetryListeners.delete(listener);
     },
@@ -152,23 +150,14 @@ export function useBackDismissable(active: boolean, onDismiss: () => void) {
 
 function normalizeState(value: unknown): SharedState {
   const parsed = value && typeof value === 'object' ? (value as Partial<SharedState>) : {};
-  const downloads = parsed.downloads && typeof parsed.downloads === 'object' ? parsed.downloads : {};
-  const progress = parsed.progress && typeof parsed.progress === 'object' ? parsed.progress : {};
   return {
     collections: parsed.collections && typeof parsed.collections === 'object' ? parsed.collections : {},
     collectionsReady: parsed.collectionsReady === true,
-    downloads: Object.fromEntries(
-      Object.entries(downloads).filter(([key, item]) => typeof key === 'string' && item && typeof item === 'object'),
-    ) as SharedState['downloads'],
-    progress: Object.fromEntries(
-      Object.entries(progress).filter(([key, item]) => typeof key === 'string' && item && typeof item === 'object'),
-    ) as SharedState['progress'],
+    completedWorks: parsed.completedWorks ?? initialState.completedWorks,
+    pendingDownloads: parsed.pendingDownloads ?? 0,
     incognito: typeof parsed.incognito === 'boolean' ? parsed.incognito : undefined,
     coverBlur: parsed.coverBlur === true,
     notificationsEnabled: parsed.notificationsEnabled === true,
-    blockedWords: Array.isArray(parsed.blockedWords)
-      ? parsed.blockedWords.filter((x): x is string => typeof x === 'string')
-      : [],
   };
 }
 
@@ -178,37 +167,46 @@ export function createSharedStateStore() {
   const listeners = new Set<() => void>();
   const channel = typeof window !== 'undefined' && 'BroadcastChannel' in window ? new BroadcastChannel(CHANNEL_NAME) : null;
   const notify = () => listeners.forEach((listener) => listener());
-  const apply = (next: SharedState, broadcast: boolean) => {
-    state = next;
-    if (typeof window !== 'undefined') {
-      if (broadcast) {
-        try {
-          window.localStorage.setItem(STATE_KEY, String(Date.now()) + Math.random());
-        } catch {
-          /* SSE remains authoritative when storage is unavailable. */
-        }
+  const notifyOtherTabs = (historyOnly = false) => {
+    if (typeof window === 'undefined') return;
+    if (channel) channel.postMessage({ kind: 'invalidate', historyOnly });
+    else {
+      try {
+        window.localStorage.setItem(STATE_KEY, (historyOnly ? 'history:' : '') + String(Date.now()) + Math.random());
+      } catch {
+        /* SSE remains authoritative when storage is unavailable. */
       }
-      if (broadcast) channel?.postMessage({ kind: 'invalidate' });
     }
-    notify();
+  };
+  const invalidate = (historyOnly: boolean) => {
+    window.dispatchEvent(new Event(historyOnly ? 'hp:history-updated' : 'hp:invalidate'));
   };
   const onStorage = (event: StorageEvent) => {
-    if (event.key === STATE_KEY) window.dispatchEvent(new Event('hp:invalidate'));
+    if (event.key === STATE_KEY) invalidate(event.newValue?.startsWith('history:') === true);
   };
   const onMessage = (event: MessageEvent) => {
-    if (event.data?.kind === 'invalidate') window.dispatchEvent(new Event('hp:invalidate'));
+    if (event.data?.kind === 'invalidate') invalidate(event.data.historyOnly === true);
   };
   if (typeof window !== 'undefined') window.addEventListener('storage', onStorage);
   channel?.addEventListener('message', onMessage);
   return {
     getSnapshot: () => state,
+    reset() {
+      telemetrySnapshot = {};
+      telemetryListeners.forEach(listener => listener());
+      state = initialState;
+      notify();
+    },
+    notifyOtherTabs,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
     setState(update: Partial<SharedState> | ((current: SharedState) => SharedState), broadcast = true) {
       const next = typeof update === 'function' ? update(state) : { ...state, ...update };
-      apply(normalizeState({ ...next, collections: { ...next.collections } }), broadcast);
+      state = normalizeState(next);
+      if (broadcast) notifyOtherTabs();
+      notify();
     },
     destroy() {
       if (typeof window !== 'undefined') window.removeEventListener('storage', onStorage);

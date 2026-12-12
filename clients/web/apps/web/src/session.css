@@ -1,0 +1,107 @@
+/* The same entrance frames local confirmation, server login and initial setup. */
+.session-gate {
+  min-height: 100svh;
+  padding: max(24px, var(--safe-top)) max(16px, var(--safe-right)) max(24px, var(--safe-bottom)) max(16px, var(--safe-left));
+  display: grid;
+  place-items: center;
+  color: var(--browse-text);
+  background: var(--desktop-bg);
+}
+.session-frame {
+  display: grid;
+  grid-template-columns: 45% minmax(0,1fr);
+  width: min(100%, 940px);
+  border-radius: 24px;
+  background: var(--browse-surface);
+  overflow: clip;
+  box-shadow: 0 16px 64px rgb(42 27 15 / 9%), 0 1px 4px rgb(42 27 15 / 6%);
+}
+.session-frame::before {
+  content: '';
+  min-height: 530px;
+  background: #433651 url('./dusk.svg') center / cover;
+}
+.session-panel {
+  padding: clamp(28px, 4.3vw, 60px);
+  align-self: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.session-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 42px;
+  font-size: 19px;
+  letter-spacing: -.035em;
+}
+.session-brand img { width: 36px; height: 36px; border-radius: 11px; }
+.session-brand span {
+  margin-inline-start: auto;
+  color: var(--control-accent);
+  border: 1.5px solid currentColor;
+  border-radius: 9px;
+  padding: 3px 6px;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.session-gate h1 {
+  margin: 0 0 16px;
+  font-family: var(--title-font);
+  font-size: clamp(26px, 2.6vw, 34px);
+  line-height: 1.25;
+  letter-spacing: -.03em;
+}
+.session-panel > p { color: var(--browse-muted); font-size: 15px; margin: 0 0 24px; line-height: 1.85; }
+.session-gate .session-panel form, .session-panel label:not(.settings-toggle) {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  width: 100%;
+  font-size: 14px;
+}
+.session-panel input:not([type='checkbox'], [type='radio']) { width: 100%; }
+.session-panel .primary-link { min-height: 48px; border-radius: 12px; gap: 12px; font-size: 15px; }
+.session-panel > .primary-link, .session-panel form .primary-link { width: 100%; margin-top: 12px; }
+.session-panel > .primary-link::after { content: ''; width: 10px; height: 10px; border-block-start: 2px solid; border-inline-end: 2px solid; transform: rotate(45deg); }
+[dir='rtl'] .session-panel > .primary-link::after { transform: rotate(-45deg); }
+.session-panel .settings-toggle { border-top: 1px solid var(--browse-border); }
+.session-panel .status { margin-top: 16px; }
+.session-panel .status-body { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.session-panel .status-body .chip { min-height: 44px; margin-inline-start: auto; }
+.connection-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: var(--control-soft);
+  color: var(--action);
+  font-size: 14px;
+  line-height: 1.55;
+  padding: calc(10px + var(--safe-top)) max(16px, var(--safe-right)) 10px max(16px, var(--safe-left));
+}
+.connection-notice svg { flex: none; }
+.connection-notice span { max-width: 72ch; overflow-wrap: anywhere; }
+#root:has(.connection-notice ~ .session-gate) { display: flex; min-height: 100svh; flex-direction: column; }
+.connection-notice ~ .session-gate { min-height: 0; flex: 1; }
+@media (min-width: 840px) {
+  .connection-notice:has(~ .app-shell) { padding-inline-start: calc(clamp(190px, 16vw, 244px) + 16px); }
+}
+.session-panel .action-row { gap: 6px; }
+.session-panel .action-row .primary-link { flex: 1; }
+.session-panel .multi-pill-group { display: flex; gap: 6px; flex-wrap: wrap; }
+.session-panel .multi-pill-group button { border-radius: 10px; padding-inline: 10px; }
+.session-panel:has(.onboarding-steps) { padding-block: 32px; }
+.session-panel:has(.onboarding-steps) .session-brand { margin-bottom: 20px; }
+.onboarding-steps { display:flex; gap:8px; margin:0 0 22px; }
+.onboarding-steps span { flex:1; padding-block:8px; border-top:3px solid var(--control-hover); color:var(--browse-muted); font-size:13px; }
+.onboarding-steps span[aria-current='step'] { border-color:var(--action); color:var(--action); font-weight:600; }
+@media (max-width: 720px) {
+  .session-frame { grid-template-columns: minmax(0, 1fr); width: min(100%, 480px); border-radius: 20px; }
+  .session-frame::before { min-height: clamp(144px, 28svh, 250px); background-position: center 58%; }
+  .session-frame:has(.onboarding-steps)::before { min-height: 104px; }
+  .session-panel { padding: 26px 24px 32px; }
+  .session-brand { margin-bottom: 24px; font-size: 17px; }
+  .session-brand img { width: 32px; height: 32px; }
+}

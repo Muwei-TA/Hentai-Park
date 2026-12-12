@@ -1,4 +1,6 @@
-import { createContext, useEffect, useRef, type MouseEvent, type ReactNode } from 'react';
+import { t } from '../i18n.js';
+import { StatusMessage } from '@hentai-park/design-system';
+import { createContext, Suspense, useEffect, useRef, type MouseEvent, type ReactNode } from 'react';
 import type { WorkTag } from '@hentai-park/domain-model';
 import type { ApiWork, Source } from '../api.js';
 
@@ -81,14 +83,7 @@ export function navigateClick(event: MouseEvent, navigate: (to: string) => void,
   }
 }
 
-export function identityMatches(key: string, source: string, workId: string) {
-  try {
-    const parts = JSON.parse(key.replace(/^download:/, ''));
-    return parts[0] === source && parts[1] === workId;
-  } catch {
-    return false;
-  }
-}
+export const RootViewActive = createContext(true);
 
 /** Keeps root tab trees mounted across switches while preserving each root view's window scrollY. */
 export function KeepAliveView({ active, children }: { active: boolean; children: ReactNode }) {
@@ -109,7 +104,9 @@ export function KeepAliveView({ active, children }: { active: boolean; children:
 
   return (
     <div hidden={!active} aria-hidden={!active || undefined} style={active ? undefined : { display: 'none' }}>
-      {children}
+      <RootViewActive.Provider value={active}>
+        <Suspense fallback={<StatusMessage title={t('正在加载')} />}>{children}</Suspense>
+      </RootViewActive.Provider>
     </div>
   );
 }

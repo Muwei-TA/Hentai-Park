@@ -1,0 +1,274 @@
+.reader-canvas:has(> .comic-reader) {
+  color: var(--browse-text);
+  background: var(--browse-surface);
+}
+
+/* Keep a full row in the flow so the last lines can scroll clear of the floating controls. */
+.reader-floating-bar {
+  width: min(100%, 40rem);
+  margin: 16px auto 8px;
+  padding: 4px;
+  color: var(--browse-text);
+  background: var(--browse-surface);
+  border: 1px solid var(--browse-border);
+  border-radius: 18px;
+  box-shadow: 0 4px 20px rgb(0 0 0 / 16%);
+}
+
+@media (min-width: 840px) {
+  .reader-floating-bar {
+    position: sticky;
+    bottom: max(16px, var(--safe-bottom));
+    z-index: 4;
+  }
+
+  /* The frame spans the text column so long lines never peek out either side of the controls. */
+  .novel-scroll-viewport ~ .reader-floating-bar {
+    bottom: 0;
+    width: 100%;
+    padding: 8px 0 max(8px, var(--safe-bottom));
+    border-radius: 0;
+    border: 0;
+    background: inherit;
+    box-shadow: none;
+  }
+  .novel-scroll-viewport ~ .reader-floating-bar .reader-seek-row {
+    width: min(100%, 40rem);
+    margin-inline: auto;
+    padding: 4px;
+    background: var(--browse-surface);
+    border: 1px solid var(--browse-border);
+    border-radius: 18px;
+  }
+}
+
+.reader-seek-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: clamp(6px, 1vw, 14px);
+  align-items: center;
+  font-size: 0.875rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.reader-seek-row button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 14px;
+}
+
+.reader-seek-row svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.reader-seek-row[dir='rtl'] svg {
+  transform: scaleX(-1);
+}
+
+.reader-seek-row input[type='range'] {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  margin: 0;
+  touch-action: none;
+}
+
+.reader-seek-row span {
+  white-space: nowrap;
+  text-align: center;
+}
+
+.reader-seek-row .reader-position {
+  width: auto;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  font-size: inherit;
+  font-weight: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.reader-seek-row .reader-position:hover,
+.reader-seek-row input:active + .reader-position {
+  color: var(--control-accent);
+  background: var(--control-hover);
+}
+
+.reader-seek-row input[type='number'] {
+  width: 100%;
+  min-width: 0;
+  text-align: center;
+}
+
+.comic-reader-head,
+.novel-reader-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  position: relative;
+  margin-block-end: 12px;
+}
+
+.comic-reader-head .reader-heading {
+  flex: 1 1 6rem;
+  min-width: 0;
+  color: var(--browse-text);
+  margin: 0;
+  line-height: 1.35;
+}
+
+/* In paged layouts the progress row shares the header so no part of an image is obscured. */
+.comic-reader-head .reader-floating-bar {
+  position: static;
+  flex: 1 0 min(100%, 16rem);
+  max-width: 28rem;
+  margin: 0;
+  padding: 0 4px;
+  box-shadow: none;
+}
+
+.comic-tools {
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.comic-reader-head .reader-tools {
+  position: static;
+}
+
+.novel-reader-head .novel-reading-status {
+  margin: 0;
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.novel-reader-head .reader-tools {
+  width: min(100%, 18rem);
+}
+
+.novel-reader .novel-notes {
+  margin-block-start: 24px;
+  color: var(--browse-text);
+  background: var(--browse-surface);
+}
+
+.novel-reader-head .reader-tools > summary,
+.comic-reader-head .reader-tools > summary {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  background: var(--browse-surface);
+  color: var(--browse-text);
+}
+
+.novel-reader-head .reader-tools > summary {
+  width: fit-content;
+  max-width: 100%;
+  margin-inline-start: auto;
+}
+
+@media (min-width: 840px) {
+  /* Tapping the middle of a long chapter opens its tools at the visible edge. */
+  :is(.novel-reader-head, .comic-reader-head):has(.reader-tools[open]) {
+    position: sticky;
+    top: max(8px, var(--safe-top));
+    z-index: 8;
+  }
+  .novel-reader-head {
+    background: inherit;
+  }
+  .comic-reader-head:has(.reader-tools[open]) {
+    background: var(--browse-surface);
+    border-radius: 12px;
+  }
+}
+
+.comic-reader-head .reader-tools-body {
+  border-radius: 16px;
+}
+
+.comic-reader-head .reader-controls {
+  margin: 0;
+  gap: 16px;
+}
+
+.comic-pages canvas[hidden] {
+  display: none;
+}
+
+.reader-crop .comic-pages.scroll-pages > .reader-page-placeholder::before {
+  aspect-ratio: var(--cropped-aspect, var(--loaded-aspect, var(--page-aspect, auto)));
+}
+
+.comic-pages.scroll-pages > .reader-page-placeholder::before {
+  content: '';
+  display: block;
+  min-height: 180px;
+  aspect-ratio: var(--loaded-aspect, var(--page-aspect, auto));
+}
+
+.comic-pages.scroll-pages .authorized-image:not(:has(canvas:not([hidden]))) {
+  aspect-ratio: var(--loaded-aspect, auto);
+}
+
+/* Mobile controls share the bottom safe area with the tools trigger. */
+@media (max-width: 839px) {
+  .mobile-reading-shell {
+    --reading-start: var(--safe-left);
+    --reading-end: var(--safe-right);
+  }
+  .mobile-reading-shell:dir(rtl) {
+    --reading-start: var(--safe-right);
+    --reading-end: var(--safe-left);
+  }
+  .mobile-reading-shell .image-reader-pagination {
+    position: fixed;
+    inset-inline: calc(var(--reading-start) + 8px) calc(var(--reading-end) + 64px);
+    bottom: calc(4px + var(--safe-bottom));
+    width: auto;
+    z-index: 33;
+    margin: 0;
+  }
+  .mobile-reading-shell .reader-seek-row {
+    font-size: 0.8125rem;
+  }
+  .mobile-reading-shell .mobile-reading-trigger {
+    inset-inline-end: calc(var(--reading-end) + 12px);
+  }
+  .mobile-reading-shell .mobile-reading-panel {
+    inset-inline: calc(var(--reading-start) + 12px) calc(var(--reading-end) + 12px);
+  }
+  .mobile-reading-shell .mobile-reading-trigger[aria-expanded='true'] {
+    color: var(--browse-text);
+    background: var(--browse-surface);
+    opacity: 1;
+  }
+  .mobile-reading-panel .reader-controls select {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .mobile-reading-shell .comic-reader-head {
+    display: contents;
+  }
+  .mobile-reading-shell .comic-reader-head .reader-heading {
+    display: none;
+  }
+  .mobile-reading-shell .reader-floating-bar:not(.image-reader-pagination) {
+    box-shadow: none;
+    background: var(--control-surface);
+    margin-block: 16px;
+  }
+}

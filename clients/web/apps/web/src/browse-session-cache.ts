@@ -40,30 +40,52 @@ function writePersisted(value: PersistedFeed) {
     try {
       const store = db.transaction(storeName, 'readwrite').objectStore(storeName);
       store.put(value);
-      const entries: Array<{ key: string; written: number }> = [];
-      const request = store.openCursor();
-      request.onsuccess = () => {
-        const cursor = request.result as IDBCursorWithValue | null;
-        if (cursor) {
-          const item = cursor.value as PersistedFeed;
-          entries.push({ key: item.key, written: Number(item.written) || 0 });
-          cursor.continue();
-          return;
-        }
-        entries.sort((a, b) => a.written - b.written);
-        for (const item of entries.slice(0, Math.max(0, entries.length - maxPersistedFeeds))) store.delete(item.key);
+      // A count needs no structured clone of the cached pages. Read timestamps
+      // for eviction only after the cache actually goes over its existing limit.
+      const count = store.count();
+      count.onsuccess = () => {
+        if (count.result <= maxPersistedFeeds) return;
+        const entries: Array<{ key: string; written: number }> = [];
+        const request = store.openCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (cursor) {
+            const item = cursor.value as PersistedFeed;
+            entries.push({ key: item.key, written: Number(item.written) || 0 });
+            cursor.continue();
+            return;
+          }
+          entries.sort((a, b) => a.written - b.written);
+          for (const item of entries.slice(0, Math.max(0, entries.length - maxPersistedFeeds))) store.delete(item.key);
+        };
       };
     } catch { /* Optional browser cache. */ }
   });
 }
-function removePersisted(source?: string) {
+// Explicit refresh keeps the last working list available offline. Account and
+// permission changes must instead discard the affected descriptors entirely.
+function invalidatePersisted(target?: string | ReadonlySet<string>) {
+  const cutoff = Date.now();
   void openDatabase().then(db => {
     if (!db) return;
     try {
-      const transaction = db.transaction(storeName, 'readwrite'), store = transaction.objectStore(storeName);
-      if (!source) { store.clear(); return; }
+      const store = db.transaction(storeName, 'readwrite').objectStore(storeName);
+      if (target === undefined) {
+        store.clear();
+        return;
+      }
       const request = store.openCursor();
-      request.onsuccess = () => { const cursor = request.result as IDBCursorWithValue | null; if (!cursor) return; if ((cursor.value as PersistedFeed).source === source) cursor.delete(); cursor.continue(); };
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const value = cursor.value as PersistedFeed;
+        if (typeof target === 'string') {
+          if (value.source === target) cursor.delete();
+        } else if (target.has(value.source) && value.written > 0 && value.written <= cutoff) {
+          cursor.update({ ...value, written: 0 });
+        }
+        cursor.continue();
+      };
     } catch { /* Optional browser cache. */ }
   });
 }
@@ -80,7 +102,7 @@ export class BrowseSession {
   scrollLeft = 0;
   private listeners = new Set<() => void>();
   private visibleShelves = 0;
-  private request?: AbortController;
+  private request?: { controller: AbortController; done: Promise<void>; more: boolean };
   private generation = 0;
   private failedMore = false;
   private cursors = new Set<string>();
@@ -88,7 +110,7 @@ export class BrowseSession {
   constructor(readonly source: string, readonly identity: string, readonly feed: string, readonly filters: string) {
     const key = JSON.stringify([source, identity, feed, JSON.parse(filters)]);
     this.hydration = readPersisted(key).then(cached => {
-      if (!cached || cached.identity !== identity || !Array.isArray(cached.pages) || !cached.pages.length) return;
+      if (this.generation !== 0 || !cached || cached.identity !== identity || !Array.isArray(cached.pages) || !cached.pages.length) return;
       this.written = cached.written;
       this.update({ pages: cached.pages, loading: false });
     });
@@ -105,43 +127,71 @@ export class BrowseSession {
   pauseIfHidden() {
     if (this.visibleShelves || !this.request) return;
     this.generation++;
-    this.request.abort();
+    this.request.controller.abort();
     this.request = undefined;
     this.update({...this.snapshot,loading:false});
   }
-  reset(notify = true) { this.generation++; this.request?.abort(); this.request = undefined; this.cursors.clear(); this.written = 0; this.scrollLeft = 0; if (notify) this.update({pages:[],loading:false}); else this.snapshot = {pages:[],loading:false}; }
-  async load(more = false) {
+  reset(notify = true) { this.generation++; this.request?.controller.abort(); this.request = undefined; this.cursors.clear(); this.written = 0; this.scrollLeft = 0; if (notify) this.update({pages:[],loading:false}); else this.snapshot = {pages:[],loading:false}; }
+  async load(more = false, force = false) {
+    const previousGeneration = this.generation;
     await this.hydration;
+    // A collapse or invalidation can win the race with IndexedDB on first use.
+    if (!this.visibleShelves || this.generation !== previousGeneration) return;
     this.touched = Date.now();
-    if (this.request) return;
-    if (!more && !this.snapshot.error && this.snapshot.pages.length && Date.now() - this.written < lifetime) return;
+    if (this.request) {
+      // A refresh can join a pending first page. A continuation cannot substitute for it.
+      if (!force || !this.request.more) return this.request.done;
+      this.request.controller.abort();
+    }
+    if (!force && !more && !this.snapshot.error && this.snapshot.pages.length && Date.now() - this.written < lifetime) return;
     const cursor = more ? this.snapshot.pages.at(-1)?.page.nextCursor : undefined;
     if (more && !cursor) return;
-    const generation = ++this.generation, request = this.request = new AbortController();
+    const generation = ++this.generation;
+    const controller = new AbortController();
     this.failedMore = more;
-    if (!this.snapshot.pages.length) this.update({...this.snapshot, loading:true, error:undefined});
+    const done = Promise.resolve().then(() => this.fetchPage(cursor ?? undefined, generation, controller.signal));
+    this.request = { controller, done, more };
+    if (force || !this.snapshot.pages.length) this.update({ ...this.snapshot, loading: true, error: undefined });
+    return done;
+  }
+
+  private async fetchPage(cursor: string | undefined, generation: number, signal: AbortSignal) {
     try {
-      const page = await api.works({source:this.source,feed:this.feed,filters:this.filters,limit:20,cursor:cursor ?? undefined},request.signal);
-      if (generation !== this.generation || request.signal.aborted) return;
-      if (!more) this.cursors.clear();
+      if (signal.aborted) return;
+      const page = await api.works({
+        source: this.source, feed: this.feed, filters: this.filters, limit: 20, cursor,
+      }, signal);
+      if (generation !== this.generation || signal.aborted) return;
       if (cursor) this.cursors.add(cursor);
+      else this.cursors.clear();
       const repeated = page.page.nextCursor && this.cursors.has(page.page.nextCursor);
       this.written = Date.now();
       if (repeated) this.failedMore = false;
-      const pages = more ? [...this.snapshot.pages, page] : [page];
+      const pages = cursor ? [...this.snapshot.pages, page] : [page];
       const nextError = repeated ? new Error(t('分页链接重复，请重试重新加载。')) : undefined;
-      writePersisted({ key: JSON.stringify([this.source, this.identity, this.feed, JSON.parse(this.filters)]), source: this.source, identity: this.identity, written: this.written, pages });
-      if (contentFingerprint(this.snapshot.pages) !== contentFingerprint(pages) || this.snapshot.error || this.snapshot.loading || nextError) {
-        this.update({pages,loading:false,error:nextError});
-      } else {
-        this.snapshot = { ...this.snapshot, loading: false };
+      writePersisted({
+        key: JSON.stringify([this.source, this.identity, this.feed, JSON.parse(this.filters)]),
+        source: this.source, identity: this.identity, written: this.written, pages,
+      });
+      if (this.snapshot.error || this.snapshot.loading || nextError ||
+        contentFingerprint(this.snapshot.pages) !== contentFingerprint(pages)) {
+        this.update({ pages, loading: false, error: nextError });
       }
     } catch (error) {
-      if (generation !== this.generation || request.signal.aborted) return;
-      const denied = error instanceof ApiError && (error.status === 401 || error.status === 403 || ['AUTH','LOGIN_REQUIRED','NOT_FOUND'].includes(error.code ?? ''));
-      this.update({pages:denied ? [] : this.snapshot.pages,loading:false,error});
-    } finally { if (generation === this.generation) this.request = undefined; }
+      if (generation !== this.generation || signal.aborted) return;
+      const denied = error instanceof ApiError && (error.status === 401 || error.status === 403 ||
+        ['AUTH', 'LOGIN_REQUIRED', 'NOT_FOUND'].includes(error.code ?? ''));
+      if (denied) {
+        this.cursors.clear();
+        this.written = this.scrollLeft = 0;
+        invalidatePersisted(this.source);
+      }
+      this.update({ pages: denied ? [] : this.snapshot.pages, loading: false, error });
+    } finally {
+      if (generation === this.generation) this.request = undefined;
+    }
   }
+  get visible() { return this.visibleShelves > 0; }
   get active() { return this.listeners.size > 0; }
   retry() { return this.load(this.failedMore && this.snapshot.pages.length > 0); }
 }
@@ -155,9 +205,36 @@ export function browseSession(source: Source, feed: string, filters: string) {
   return session;
 }
 
+/** Pausing an explicitly hidden source must not create a new session or open IndexedDB. */
+export function pauseHiddenShelf(source: string) {
+  sessions.get(source)?.pauseIfHidden();
+}
+
+/** Match the catalog's four-request budget. Each shelf commits independently. */
+export async function refreshBrowseSessions(sources: readonly string[]) {
+  const requested = new Set(sources);
+  const queue: BrowseSession[] = [];
+  for (const session of sessions.values()) {
+    if (!requested.has(session.source)) continue;
+    session.written = 0;
+    if (session.visible) queue.push(session);
+  }
+  if (requested.size) invalidatePersisted(requested);
+  let failures = 0;
+  const refresh = async () => {
+    for (let session = queue.shift(); session; session = queue.shift()) {
+      if (!session.visible || sessions.get(session.source) !== session) continue;
+      await session.load(false, true);
+      if (session.snapshot.error) failures++;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(queue.length, 4) }, refresh));
+  return failures;
+}
+
 export function clearBrowseSessions(source?: string) {
   for (const entry of sessions.values()) if (!source || source === entry.source) entry.reset();
-  removePersisted(source);
+  invalidatePersisted(source);
   window.dispatchEvent(new CustomEvent('hp:browse-invalidated',{detail:{source}}));
 }
 

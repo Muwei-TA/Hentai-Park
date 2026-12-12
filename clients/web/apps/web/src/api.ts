@@ -381,6 +381,7 @@ const sessionChannel = typeof window !== 'undefined' && 'BroadcastChannel' in wi
 function clearSession() {
   csrfToken = '';
   currentSessionId = '';
+  sharedGets.clear();
   window.dispatchEvent(new Event('hp:unauthorized'));
 }
 if (sessionChannel) sessionChannel.onmessage = event => {if (event.data === 'logout') clearSession();};
@@ -469,7 +470,10 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   }
   const csrf = getCsrfToken();
   if (init.method && init.method !== 'GET' && csrf) headers.set('x-csrf-token', csrf);
-  const response = await fetch(API_BASE + path, { ...init, headers, credentials: 'include' });
+  const response = await fetch(API_BASE + path, { ...init, headers, credentials: 'include' }).catch((reason: unknown) => {
+    if (init.signal?.aborted || !(reason instanceof TypeError)) throw reason;
+    throw new ApiError(requestErrorMessage('NETWORK'), 0, { code: 'NETWORK' });
+  });
   const body = (await response.json().catch((error: unknown) => {
     if (error instanceof Error && error.name === 'AbortError') throw error;
     return null;
@@ -491,11 +495,22 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
       requestId: shape?.requestId ?? responseRequestId,
     });
   }
+  // A proxy error page with status 200 must never be accepted as an authenticated session or settings.
+  if ((path === '/api/v1/session' && (!body || typeof body !== 'object' || !('authenticated' in body) ||
+        typeof body.authenticated !== 'boolean')) ||
+      (path === '/api/v1/settings' && (!init.method || init.method === 'GET') && (!body || typeof body !== 'object' ||
+        !('settings' in body) || !body.settings || typeof body.settings !== 'object' || Array.isArray(body.settings)))) {
+    throw new ApiError(requestErrorMessage('HTTP'), response.status, { code: 'HTTP' });
+  }
   if (body && typeof body === 'object' && 'csrfToken' in body) csrfToken = String(body.csrfToken ?? '');
   if (body && typeof body === 'object' && 'sessionId' in body && 'authenticated' in body && body.authenticated === true) {
     const next = String(body.sessionId);
-    if (currentSessionId && currentSessionId !== next) window.dispatchEvent(new Event('hp:session-rotated'));
+    const rotated = currentSessionId !== '' && currentSessionId !== next;
     currentSessionId = next;
+    if (rotated) {
+      sharedGets.clear();
+      window.dispatchEvent(new Event('hp:session-rotated'));
+    }
   }
   if (path.endsWith('/session/logout')) {
     if (sessionChannel) sessionChannel.postMessage('logout');
@@ -507,6 +522,7 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   if (
     response.ok &&
     !path.startsWith('/api/v1/web-player/') &&
+    !(path.startsWith('/api/v1/media/') && path.endsWith('/renew')) &&
     init.method &&
     init.method !== 'GET' &&
     ![
@@ -534,7 +550,11 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
         /* Accepted by server. */
       }
     }
-    window.dispatchEvent(new CustomEvent('hp:committed', { detail: { path, keys } }));
+    if (path === '/api/v1/settings') sharedGets.delete(path);
+    const ignoredHistory = path.startsWith('/api/v1/history') && body && typeof body === 'object' && 'saved' in body && body.saved === false;
+    const settingsVersion = path === '/api/v1/settings' && body && typeof body === 'object' &&
+      'version' in body && typeof body.version === 'number' ? body.version : undefined;
+    if (!ignoredHistory) window.dispatchEvent(new CustomEvent('hp:committed', { detail: { path, keys, settingsVersion } }));
   }
   return body as T;
 }
@@ -543,7 +563,9 @@ const sharedGets = new Map<string, Promise<unknown>>();
 function sharedGet<T>(path: string): Promise<T> {
   const existing = sharedGets.get(path);
   if (existing) return existing as Promise<T>;
-  const pending = request<T>(path).finally(() => sharedGets.delete(path));
+  const pending = request<T>(path).finally(() => {
+    if (sharedGets.get(path) === pending) sharedGets.delete(path);
+  });
   sharedGets.set(path, pending);
   return pending;
 }
@@ -581,7 +603,12 @@ function bytesToBase64(buffer: ArrayBuffer): string {
 }
 
 export const api = {
-  activity: () => request('/api/v1/session/activity', { method: 'POST' }),
+  activity: (tabId: string, visible: boolean) =>
+    request<Partial<Session>>('/api/v1/session/activity', {
+      method: 'POST',
+      body: JSON.stringify({ tabId, visible }),
+      keepalive: true,
+    }),
   session: {
     get: () => request<Session>('/api/v1/session'),
     login: (token = '') =>
@@ -743,8 +770,8 @@ export const api = {
         query({ showBlocked: showBlocked ? 'true' : undefined }),
       { signal },
     ),
-  library: (params: { cursor?: string; limit?: number } = {}) =>
-    request<ApiEnvelope<LibraryEntry>>('/api/v1/library' + query(params)),
+  library: (params: { cursor?: string; limit?: number } = {}, signal?: AbortSignal) =>
+    request<ApiEnvelope<LibraryEntry>>('/api/v1/library' + query(params), { signal }),
   similarFavorite: (source: string, workId: string, signal?: AbortSignal) =>
     request<{ match: Pick<ApiWork, 'source' | 'workId' | 'title' | 'category' | 'presentation'> | null }>(
       '/api/v1/library/similar-favorite' + query({ source, workId }), { signal },
@@ -800,7 +827,9 @@ export const api = {
       categories?: string;
       category?: string;
       uniqueWorks?: boolean;
+      view?: 'library';
     } = {},
+    signal?: AbortSignal,
   ) =>
     request<ApiEnvelope<HistoryEntry>>(
       '/api/v1/history' +
@@ -809,6 +838,7 @@ export const api = {
           resume: params.resume ? 'true' : undefined,
           uniqueWorks: params.uniqueWorks ? 'true' : undefined,
         }),
+      { signal },
     ),
   deleteHistoryEntries: (scopeKeys: string[]) =>
     request<{ deleted: boolean }>('/api/v1/history', {
@@ -843,6 +873,26 @@ export const api = {
       '/api/v1/history/' + enc(source) + '/' + enc(workId) + '/' + enc(chapterId),
       { method: 'PATCH', body: JSON.stringify({ ...body, requestKey: requestKey() }), keepalive: true },
     ),
+  // Older instances ignore view=summary and return individual tasks.
+  async downloadSummary() {
+    type WorkSummary = { source: string; workId: string; completed: number; pending: number };
+    const rows = await allPages(params =>
+      request<ApiEnvelope<WorkSummary | DownloadTask>>('/api/v1/downloads' + query({ ...params, view: 'summary' })),
+    );
+    const completedWorks = new Set<string>();
+    let pendingDownloads = 0;
+    for (const row of rows) {
+      if ('status' in row) {
+        if (row.status !== 'completed' && row.status !== 'cancelled') pendingDownloads++;
+        if (row.status !== 'completed') continue;
+      } else {
+        pendingDownloads += row.pending;
+        if (!row.completed) continue;
+      }
+      completedWorks.add(workIdentityKey({ source: row.source, id: row.workId }));
+    }
+    return { completedWorks, pendingDownloads };
+  },
   downloads: (params: { cursor?: string; limit?: number } = {}) =>
     request<ApiEnvelope<DownloadTask>>('/api/v1/downloads' + query(params)),
   createDownload: (input: DownloadIdentity) =>
@@ -910,10 +960,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ eventIds, requestKey: requestKey() }),
     }),
-  settings: () => sharedGet<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings'),
-  updateSettings: (settings: Record<string, unknown>, version?: number) =>
+  settings: (fresh = false) => {
+    if (fresh) sharedGets.delete('/api/v1/settings');
+    return sharedGet<{ settings: Record<string, unknown>; version: number; eventSequence?: number }>('/api/v1/settings');
+  },
+  updateSettings: (settings: Record<string, unknown>, version?: number, signal?: AbortSignal) =>
     request<{ settings: Record<string, unknown>; version: number }>('/api/v1/settings', {
       method: 'PATCH',
+      signal,
       body: JSON.stringify({ settings, version, requestKey: requestKey() }),
     }),
   backupExport: async (include?: string[]) => {
@@ -1034,8 +1088,10 @@ export function directImageUrl(authorization: MediaTokenRequest): string | undef
   return API_BASE + authorization.directUrl;
 }
 
-export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: AbortSignal) {
-  let lastEventId = '';
+export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: AbortSignal, initialSequence?: number) {
+  // A missing cursor (older API) deliberately requests a full resync. Zero is a valid cursor.
+  let lastEventId = initialSequence !== undefined && Number.isSafeInteger(initialSequence) && initialSequence >= 0
+    ? String(initialSequence) : '';
   let stopped = false;
   let retry = 500;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1052,7 +1108,9 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
         credentials: 'include',
         signal: active.signal,
       });
+      if (stopped || current !== generation) return;
       if (response.status === 423) {
+        active = undefined;
         if (typeof window !== 'undefined') window.dispatchEvent(new Event('hp:app-locked'));
         return;
       }
@@ -1147,6 +1205,8 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
     signal?.removeEventListener('abort', stop);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', reconnect);
+      window.removeEventListener('hp:app-locked', suspend);
+      window.removeEventListener('hp:resume-read', reconnect);
       window.removeEventListener('pageshow', reconnect);
       window.removeEventListener('pagehide', suspend);
       document.removeEventListener('visibilitychange', reconnect);
@@ -1155,6 +1215,8 @@ export function subscribeEvents(onEvent: (event: DomainEvent) => void, signal?: 
   signal?.addEventListener('abort', stop, { once: true });
   if (typeof window !== 'undefined') {
     window.addEventListener('online', reconnect);
+    window.addEventListener('hp:app-locked', suspend);
+    window.addEventListener('hp:resume-read', reconnect);
     window.addEventListener('pageshow', reconnect);
     window.addEventListener('pagehide', suspend);
     document.addEventListener('visibilitychange', reconnect);

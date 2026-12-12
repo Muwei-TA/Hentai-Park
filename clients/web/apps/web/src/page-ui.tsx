@@ -1,6 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { EmptyState, StatusMessage } from '@hentai-park/design-system';
 import { ApiError } from './api.js';
+import { RootViewActive } from './app/app-context.js';
 import { t } from './i18n.js';
 
 const asyncCache = new Map<string, { data: unknown; written: number }>();
@@ -31,4 +32,33 @@ export function useAsync<T>(load: (signal: AbortSignal) => Promise<T>, deps: Rea
 export function PageHeader({ title, description, children }: { title: string; description?: string; children?: ReactNode }) { return <section className="page-header"><div><h1>{title}</h1>{description ? <p>{description}</p> : null}</div>{children ? <div className="page-header-actions">{children}</div> : null}</section>; }
 export function StateView({ loading, error, empty, emptyDetail, emptyAction, children }: { loading?: boolean; error?: unknown; empty?: boolean; emptyDetail?: string; emptyAction?: ReactNode; children: ReactNode }) { if (loading) return <StatusMessage title={t("正在加载")} />; if (error) return <StatusMessage tone="danger" title={t("无法加载内容")}><p>{errorMessage(error)}</p><div className="action-row">{error instanceof ApiError && error.causeCategory === 'source' && /AUTH|LOGIN|VERIFICATION|CLOUDFLARE/.test(error.code ?? '') ? <a className="chip" href="/sources">{t("前往站点登录或验证")}</a> : null}<button className="chip" onClick={() => window.dispatchEvent(new Event('hp:retry-read'))}>{t("重试加载")}</button></div></StatusMessage>; if (empty) return <EmptyState title={t("暂无内容")} detail={emptyDetail ?? t("可调整筛选条件，或返回上一级继续浏览。")} action={emptyAction} />; return <>{children}</>; }
 
-export function useServerVersion(events?: readonly string[]) { const [version, setVersion] = useState(0); useEffect(() => { let timer: ReturnType<typeof setTimeout> | undefined; const invalidate = (event: Event) => { const detail = (event as CustomEvent<{eventTypes?: unknown;path?:string;keys?:unknown}>).detail; const visualSettings=['theme','seedColor','language','desktopScale']; if (event.type === 'hp:committed' && detail?.path === '/api/v1/settings' && Array.isArray(detail.keys) && detail.keys.length>0 && detail.keys.every((key)=>typeof key==='string' && visualSettings.includes(key))) return; const types = detail?.eventTypes; if (events && event.type === 'hp:server-update' && Array.isArray(types) && types.every(value=>typeof value==='string') && !types.includes('sync.required') && !types.some(type=>events.includes(type))) return; if (timer) clearTimeout(timer); timer = setTimeout(() => setVersion((value) => value + 1), 100); }; for (const name of ['hp:server-update', 'hp:committed', 'hp:invalidate']) window.addEventListener(name, invalidate); return () => { if (timer) clearTimeout(timer); for (const name of ['hp:server-update', 'hp:committed', 'hp:invalidate']) window.removeEventListener(name, invalidate); }; }, [JSON.stringify(events)]); return version; }
+// The shell coalesces writes and their SSE echoes before notifying active views.
+export function useServerVersion(events?: readonly string[]) {
+  const [version, setVersion] = useState(0);
+  const active = useContext(RootViewActive);
+  const dirty = useRef(false);
+  useLayoutEffect(() => {
+    const refresh = () => {
+      dirty.current = false;
+      setVersion(value => value + 1);
+    };
+    if (active && dirty.current) refresh();
+    const update = (event: Event) => {
+      const detail = (event as CustomEvent<{ eventTypes?: string[]; appearanceOnly?: boolean }>).detail;
+      if (detail?.appearanceOnly) return;
+      const types = detail?.eventTypes;
+      if (events && Array.isArray(types) && !types.includes('sync.required') &&
+          !types.some(type => events.includes(type))) return;
+      // Hidden roots keep their forms and scroll positions. Only defer high-frequency
+      // progress notifications, never sign-out, privacy changes or a full resync.
+      if (!active && types?.length && types.every(type => type === 'chapter.progressed' || type === 'download.statusChanged')) {
+        dirty.current = true;
+      } else {
+        refresh();
+      }
+    };
+    window.addEventListener('hp:server-update', update);
+    return () => window.removeEventListener('hp:server-update', update);
+  }, [active, JSON.stringify(events)]);
+  return version;
+}

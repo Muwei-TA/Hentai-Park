@@ -8,11 +8,13 @@ import { CoverImage } from '../cover-image.js';
 import { t } from '../i18n.js';
 import { ImageReaderLayout } from '../image-reader-layout.js';
 import { cropComicMargins, restoreImage } from '../image-transform.js';
-import { SelectedTextTranslation, TranslateText } from '../language-tools.js';
+import { SelectedTextTranslation } from '../language-tools.js';
 import { LiveChat } from '../live-chat.js';
 import { loadHls, playerModuleError } from '../load-hls.js';
 import { useMediaGrant } from '../media-grant.js';
 import { MediaSurface } from '../media-surface.js';
+import { seekTo } from '../media-timeline.js';
+import { AudioTranscript } from '../media-transcript.js';
 import { useMediaLifecycle, useSharedState, type ProgressState } from '../native.js';
 import { NovelReader } from '../novel-reader.js';
 import { StateView, errorMessage, useAsync } from '../page-ui.js';
@@ -61,7 +63,7 @@ export function AuthorizedImage({
 
   useEffect(() => {
     const node = root.current;
-    if (!node || !active) {
+    if (controlled || !node || !active) {
       setNear(false);
       return;
     }
@@ -94,7 +96,7 @@ export function AuthorizedImage({
       window.removeEventListener('resize', check);
       document.removeEventListener('visibilitychange', update);
     };
-  }, [active]);
+  }, [active, controlled]);
 
   useEffect(() => {
     setError(undefined);
@@ -486,8 +488,16 @@ function ArticleContent({
   );
 }
 
+function setPlaybackRate(media: HTMLMediaElement | null, rate: number) {
+  if (media && Number.isFinite(rate) && rate > 0) {
+    media.defaultPlaybackRate = rate;
+    media.playbackRate = rate;
+  }
+}
+
 export function ReaderContent({
   reader,
+  playbackActive = true,
   mediaKind,
   formatHint,
   playbackOptions,
@@ -502,6 +512,7 @@ export function ReaderContent({
   chapterFooter,
 }: {
   reader: ReaderPayload;
+  playbackActive?: boolean;
   mediaKind: string;
   formatHint?: string;
   playbackOptions?: ReactNode;
@@ -517,13 +528,15 @@ export function ReaderContent({
 }) {
   const prefs = usePreferences();
   const pages = reader.pages ?? [];
-  const [rate, setRate] = useState(1);
+  const isLive = reader.category === 'live';
+  const preference = isLive ? 1 : Number(prefs.settings.playbackRate);
+  const [rate, setRate] = useState(preference);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
 
   useEffect(() => {
-    setRate(Number(prefs.settings.playbackRate));
-    if (mediaRef.current) mediaRef.current.playbackRate = Number(prefs.settings.playbackRate);
-  }, [prefs.settings.playbackRate]);
+    setRate(preference);
+    setPlaybackRate(mediaRef.current, preference);
+  }, [preference]);
 
   useEffect(() => {
     const hidden = () => {
@@ -575,53 +588,19 @@ export function ReaderContent({
   const [subtitleIndex, setSubtitleIndex] = useState(
     Math.max(0, reader.subtitles?.findIndex((track) => track.language === 'zh') ?? 0),
   );
-  const [cueText, setCueText] = useState('');
-  const [cueList, setCueList] = useState<Array<{ startTime: number; endTime: number; text: string }>>([]);
-  const [activeCueIdx, setActiveCueIdx] = useState(-1);
-
   const subtitleFailure = useCallback((message: string) => setSubtitleErrors((value) => [...new Set([...value, message])]), []);
 
+  // Native playback controls can switch tracks without opening our settings dialog.
   useEffect(() => {
-    if (!audio) return;
-    const media = mediaRef.current;
-    if (!media) return;
-    const observed = new Set<TextTrack>();
-    const syncCues = () => {
-      const selected = media.textTracks[subtitleIndex];
-      const all = Array.from(selected?.cues ?? []).map((item) => ({
-        startTime: item.startTime,
-        endTime: item.endTime,
-        text: 'text' in item ? String((item as VTTCue).text) : '',
-      }));
-      setCueList(all);
-      const activeText = Array.from(selected?.activeCues ?? [])
-        .map((item) => ('text' in item ? String((item as VTTCue).text) : ''))
-        .join('\n');
-      setCueText(activeText);
-      const activeIdx = all.findIndex((c) => media.currentTime >= c.startTime && media.currentTime <= c.endTime);
-      setActiveCueIdx(activeIdx);
+    const tracks = mediaRef.current?.textTracks;
+    if (audio || !tracks || !reader.subtitles?.length) return;
+    const selected = () => {
+      const index = Array.from(tracks).findIndex((track) => track.mode === 'showing');
+      if (index >= 0 && index < reader.subtitles!.length) setSubtitleIndex(index);
     };
-    const configure = () => {
-      Array.from(media.textTracks).forEach((track, index) => {
-        track.mode = index === subtitleIndex ? 'hidden' : 'disabled';
-        if (!observed.has(track)) {
-          observed.add(track);
-          track.addEventListener('cuechange', syncCues);
-        }
-      });
-      syncCues();
-    };
-    media.textTracks.addEventListener('addtrack', configure);
-    media.addEventListener('loadedmetadata', configure);
-    media.addEventListener('loadeddata', configure);
-    configure();
-    return () => {
-      media.textTracks.removeEventListener('addtrack', configure);
-      media.removeEventListener('loadedmetadata', configure);
-      media.removeEventListener('loadeddata', configure);
-      observed.forEach((track) => track.removeEventListener('cuechange', syncCues));
-    };
-  }, [audio, token, subtitleIndex, subtitleAttempt]);
+    tracks.addEventListener('change', selected);
+    return () => tracks.removeEventListener('change', selected);
+  }, [audio, token, mediaError, reader.subtitles]);
 
   const subtitleTracks = (reader.subtitles ?? []).map((track, index) => (
     <AuthorizedTrack
@@ -638,7 +617,7 @@ export function ReaderContent({
   const attachMedia = useCallback(
     (element: HTMLMediaElement | null) => {
       mediaRef.current = element;
-      if (element) element.playbackRate = currentRate.current;
+      setPlaybackRate(element, currentRate.current);
       setMedia(element);
     },
     [setMedia],
@@ -646,28 +625,40 @@ export function ReaderContent({
   const mediaFailure = useRef(setMediaError);
   mediaFailure.current = setMediaError;
 
-  /* MediaSession lock-screen controls & metadata */
+  // A preloaded short video must not take the lock screen away from the playing item.
   useEffect(() => {
-    if (!playback || !('mediaSession' in navigator)) return;
-    try {
-      const coverUrl = audioWork.data?.coverAuthorization ? directImageUrl(audioWork.data.coverAuthorization) : undefined;
-      navigator.mediaSession.metadata = new MediaMetadata({
-        title: reader.title || reader.workTitle || 'HentaiPark',
-        artist: reader.workTitle || reader.source || '',
-        artwork: coverUrl ? [{ src: coverUrl }] : [],
-      });
-      navigator.mediaSession.setActionHandler('play', () => void mediaRef.current?.play().catch(() => {}));
-      navigator.mediaSession.setActionHandler('pause', () => mediaRef.current?.pause());
-      navigator.mediaSession.setActionHandler('seekbackward', () => {
-        if (mediaRef.current) mediaRef.current.currentTime = Math.max(0, mediaRef.current.currentTime - 10);
-      });
-      navigator.mediaSession.setActionHandler('seekforward', () => {
-        if (mediaRef.current) mediaRef.current.currentTime = mediaRef.current.currentTime + 10;
-      });
-    } catch {
-      /* Optional MediaSession */
-    }
-  }, [playback, reader.title, reader.workTitle, reader.source, audioWork.data?.coverAuthorization]);
+    const media = mediaRef.current;
+    if (!media || !playback || !playbackActive || !('mediaSession' in navigator)) return;
+    const session = navigator.mediaSession;
+    let metadata: MediaMetadata | undefined;
+    const activate = () => {
+      try {
+        const coverUrl = audioWork.data?.coverAuthorization ? directImageUrl(audioWork.data.coverAuthorization) : undefined;
+        metadata = new MediaMetadata({
+          title: reader.title || reader.workTitle || 'HentaiPark',
+          artist: reader.workTitle || reader.source || '',
+          artwork: coverUrl ? [{ src: coverUrl }] : [],
+        });
+        session.metadata = metadata;
+        session.setActionHandler('play', () => void media.play().catch(() => {}));
+        session.setActionHandler('pause', () => media.pause());
+        session.setActionHandler('seekbackward', isLive ? null : () => seekTo(media, media.currentTime - 10));
+        session.setActionHandler('seekforward', isLive ? null : () => seekTo(media, media.currentTime + 10));
+      } catch {
+        /* Optional MediaSession */
+      }
+    };
+    media.addEventListener('play', activate);
+    if (!media.paused) activate();
+    return () => {
+      media.removeEventListener('play', activate);
+      if (!metadata || session.metadata !== metadata) return;
+      session.metadata = null;
+      for (const action of ['play', 'pause', 'seekbackward', 'seekforward'] as const) {
+        try { session.setActionHandler(action, null); } catch { /* Unsupported action */ }
+      }
+    };
+  }, [playback, playbackActive, token, mediaError, isLive, reader.title, reader.workTitle, reader.source, audioWork.data?.coverAuthorization]);
 
   /* Direct format-hinted attachment: eliminates blocking HEAD probe when `format` is already known! */
   useEffect(() => {
@@ -710,7 +701,7 @@ export function ReaderContent({
       media.removeAttribute('src');
       media.load();
     };
-  }, [playback, token, formatHint, reader.format]);
+  }, [playback, token, mediaError, formatHint, reader.format]);
 
   const onMediaError = () => setMediaError(t('媒体加载失败，请重试播放。'));
   const fullscreen = () => {
@@ -729,6 +720,9 @@ export function ReaderContent({
         {controlNotice}
         <MediaSurface
           audio={audio}
+          live={isLive}
+          onCaptionChange={reader.subtitles?.length ? setSubtitleIndex : undefined}
+          showRecovery={Boolean(mediaError && playbackOptions)}
           title={reader.workTitle || reader.title}
           subtitle={reader.title}
           artwork={
@@ -739,25 +733,27 @@ export function ReaderContent({
           settings={
             <>
               <div className="reader-controls">
-                <label>
-                  {t('播放速度')}
-                  <select
-                    aria-label={t('播放速度')}
-                    value={rate}
-                    onChange={(event) => {
-                      const value = Number(event.target.value);
-                      setRate(value);
-                      void prefs.save({ playbackRate: value });
-                      if (mediaRef.current) mediaRef.current.playbackRate = value;
-                    }}
-                  >
-                    {[0.5, 1, 1.25, 1.5, 2].map((value) => (
-                      <option key={value} value={value}>
-                        {value}×
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                {!isLive && (
+                  <label>
+                    {t('播放速度')}
+                    <select
+                      aria-label={t('播放速度')}
+                      value={rate}
+                      onChange={(event) => {
+                        const value = Number(event.target.value);
+                        setRate(value);
+                        void prefs.save({ playbackRate: value });
+                        setPlaybackRate(mediaRef.current, value);
+                      }}
+                    >
+                      {[0.5, 1, 1.25, 1.5, 2].map((value) => (
+                        <option key={value} value={value}>
+                          {value}×
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 {!audio &&
                 token &&
                 !mediaError &&
@@ -765,9 +761,12 @@ export function ReaderContent({
                 typeof HTMLVideoElement.prototype.requestPictureInPicture === 'function' ? (
                   <button
                     className="chip"
-                    onClick={() => {
+                    type="button"
+                    onClick={(event) => {
+                      event.currentTarget.closest('dialog')?.close();
                       const video = mediaRef.current as HTMLVideoElement | null;
-                      if (video) displayControl(t('画中画'), () => video.requestPictureInPicture());
+                      if (video) displayControl(t('画中画'), () => document.pictureInPictureElement === video
+                        ? document.exitPictureInPicture() : video.requestPictureInPicture());
                     }}
                   >
                     {t('画中画')}
@@ -830,6 +829,7 @@ export function ReaderContent({
                   value={subtitleIndex}
                   onChange={(event) => setSubtitleIndex(Number(event.target.value))}
                 >
+                  <option value="-1">{t('关闭')}</option>
                   {reader.subtitles.map((track, index) => (
                     <option key={index} value={index}>
                       {track.label}
@@ -838,35 +838,13 @@ export function ReaderContent({
                 </select>
               </label>
             </div>
-            <p>{cueText || t('当前时间没有字幕')}</p>
-            {cueText && prefs.settings.contentTranslationEnabled ? <TranslateText text={cueText} /> : null}
-            {cueList.length > 0 ? (
-              <details>
-                <summary>
-                  {t('字幕时间轴')} ({cueList.length})
-                </summary>
-                <div className="voice-cue-list">
-                  {cueList.map((cue, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      className={`voice-cue-row ${i === activeCueIdx ? 'active' : ''}`}
-                      onClick={() => {
-                        if (mediaRef.current) {
-                          mediaRef.current.currentTime = cue.startTime;
-                          void mediaRef.current.play().catch(() => {});
-                        }
-                      }}
-                    >
-                      <small style={{ fontVariantNumeric: 'tabular-nums', opacity: 0.7 }}>
-                        {Math.floor(cue.startTime / 60)}:{String(Math.floor(cue.startTime % 60)).padStart(2, '0')}
-                      </small>
-                      <span>{cue.text}</span>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
+            {token && !mediaError && (
+              <AudioTranscript
+                mediaRef={mediaRef}
+                selected={subtitleIndex}
+                translate={Boolean(prefs.settings.contentTranslationEnabled)}
+              />
+            )}
           </section>
         ) : null}
       </div>
@@ -878,6 +856,7 @@ export function ReaderContent({
       <ImageReaderLayout
         key={JSON.stringify([reader.source,reader.workId])} source={reader.source} workId={reader.workId}
         count={pages.length}
+        pageSizes={pages}
         pageTransform={index => pages[index]?.transform}
         title={reader.workTitle + ' · ' + reader.title}
         initialPage={initialPage}
@@ -1071,7 +1050,7 @@ export function ReaderPage({
   }, [active, media]);
 
   useEffect(() => {
-    if (!media) return;
+    if (!media || !active) return;
     const position = state.data?.category === 'live' ? undefined : resumePosition.current ?? state.data?.videoPosition;
     const restore = () => {
       if (typeof position === 'number' && Number.isFinite(position) && position > 0 && media.currentTime === 0) {
@@ -1087,7 +1066,7 @@ export function ReaderPage({
     if (media.readyState >= 1) restore();
     else media.addEventListener('loadedmetadata', restore, { once: true });
     return () => media.removeEventListener('loadedmetadata', restore);
-  }, [media, state.data?.videoPosition, state.data?.category, token]);
+  }, [media, active, state.data?.videoPosition, state.data?.category, token]);
 
   const preservePosition = useCallback(() => {
     if (media) {
@@ -1235,6 +1214,7 @@ export function ReaderPage({
             <ReaderContent
               key={chapterIdentityKey({ source, workId, chapterId })}
               reader={reader}
+              playbackActive={active}
               mediaKind={reader.mediaKind}
               formatHint={selectedMedia?.format ?? reader.format}
               playbackOptions={

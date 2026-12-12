@@ -1,22 +1,26 @@
 import {
   StrictMode,
   Suspense,
-  lazy,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
+  type ReactNode,
 } from 'react';
 import { createRoot } from 'react-dom/client';
+import { lazyView } from './app/lazy-view.js';
 import { ConfirmProvider, StatusMessage, ToastHost, applySeedTheme } from '@hentai-park/design-system';
-import { chapterIdentityKey, workIdentityKey } from '@hentai-park/domain-model';
+import { workIdentityKey } from '@hentai-park/domain-model';
 import './tokens.css';
 import './styles.css';
 import './controls.css';
 import './desktop.css';
+import './discovery.css';
 import './refactor-ux.css';
+import './session.css';
 import appIcon from './app-icon.png';
 import { allPages, api, request, subscribeEvents, type Session } from './api.js';
 import {
@@ -33,11 +37,9 @@ import {
 import { AppLockGate } from './app-lock.js';
 import { clearBrowseSessions, handleBrowseSessionEvent } from './browse-session-cache.js';
 import { NavigationIcon, categoryLabels, domainHref, domainOrder } from './browse-ui.js';
-import { configureCoverCache } from './cover-image.js';
 import { DesktopBack, DesktopScrollTop } from './desktop-navigation.js';
 import { languageNames, pluginText, setLanguage, t, useLanguage } from './i18n.js';
 import {
-  downloadKey,
   recordInternalPush,
   resolveThemePreference,
   setThemeMode,
@@ -49,90 +51,140 @@ import {
 } from './native.js';
 import { PageHeader, errorMessage, useAsync, useServerVersion } from './page-ui.js';
 import { DiscoverPage } from './pages/discover-page.js';
-import { OfflinePage } from './data-controls.js';
-import { DownloadsPage } from './pages/downloads-page.js';
-import { LibraryPage } from './pages/library-page.js';
-import { CommentLinkDestination } from './content-controls.js';
 import { PreferenceSettingsContext as PreferenceContext, PreferencesProvider, usePreferences } from './preferences.js';
-import { SettingsPage, settingsSectionTitles } from './settings-page.js';
+import { settingsSectionTitles } from './app/settings-navigation.js';
 
-/* Route-level React.lazy code splitting for secondary/heavy views */
-const SearchPage = lazy(() => import('./pages/search-page.js').then((m) => ({ default: m.SearchPage })));
-const ReverseSearch = lazy(() => import('./pages/search-page.js').then((m) => ({ default: m.ReverseSearch })));
-const SourcePage = lazy(() => import('./pages/source-page.js').then((m) => ({ default: m.SourcePage })));
-const SourcesPage = lazy(() => import('./pages/source-page.js').then((m) => ({ default: m.SourcesPage })));
-const WorkPage = lazy(() => import('./pages/work-page.js').then((m) => ({ default: m.WorkPage })));
-const ReaderPage = lazy(() => import('./pages/reader-page.js').then((m) => ({ default: m.ReaderPage })));
-const AlbumPage = lazy(() => import('./pages/album-page.js').then((m) => ({ default: m.AlbumPage })));
-const RankingsPage = lazy(() => import('./rankings.js').then((m) => ({ default: m.RankingsPage })));
-const SubscriptionsPage = lazy(() => import('./subscriptions-page.js').then((m) => ({ default: m.SubscriptionsPage })));
-const ChannelPage = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.ChannelPage })));
-const GameDownloadRecovery = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.GameDownloadRecovery })));
-const PostPage = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.PostPage })));
-const TavernLibraryPage = lazy(() => import('./extended-pages.js').then((m) => ({ default: m.TavernLibraryPage })));
-const LogsPage = lazy(() => import('./pages/logs-and-licenses.js').then((m) => ({ default: m.LogsPage })));
-const LicensesPage = lazy(() => import('./pages/logs-and-licenses.js').then((m) => ({ default: m.LicensesPage })));
+/* Load heavy views on first visit. Mounted root views keep their state. */
+const OfflinePage = lazyView(() => import('./data-controls.js').then(m => m.OfflinePage));
+const DownloadsPage = lazyView(() => import('./pages/downloads-page.js').then(m => m.DownloadsPage));
+const LibraryPage = lazyView(() => import('./pages/library-page.js').then(m => m.LibraryPage));
+const CommentLinkDestination = lazyView(() => import('./content-controls.js').then(m => m.CommentLinkDestination));
+const SettingsPage = lazyView(() => import('./settings-page.js').then(m => m.SettingsPage));
+const SearchPage = lazyView(() => import('./pages/search-page.js').then(m => m.SearchPage));
+const ReverseSearch = lazyView(() => import('./pages/search-page.js').then(m => m.ReverseSearch));
+const SourcePage = lazyView(() => import('./pages/source-page.js').then(m => m.SourcePage));
+const SourcesPage = lazyView(() => import('./pages/source-page.js').then(m => m.SourcesPage));
+const WorkPage = lazyView(() => import('./pages/work-page.js').then(m => m.WorkPage));
+const ReaderPage = lazyView(() => import('./pages/reader-page.js').then(m => m.ReaderPage));
+const AlbumPage = lazyView(() => import('./pages/album-page.js').then(m => m.AlbumPage));
+const RankingsPage = lazyView(() => import('./rankings.js').then(m => m.RankingsPage));
+const SubscriptionsPage = lazyView(() => import('./subscriptions-page.js').then(m => m.SubscriptionsPage));
+const ChannelPage = lazyView(() => import('./extended-pages.js').then(m => m.ChannelPage));
+const GameDownloadRecovery = lazyView(() => import('./extended-pages.js').then(m => m.GameDownloadRecovery));
+const PostPage = lazyView(() => import('./extended-pages.js').then(m => m.PostPage));
+const TavernLibraryPage = lazyView(() => import('./extended-pages.js').then(m => m.TavernLibraryPage));
+const LogsPage = lazyView(() => import('./pages/logs-and-licenses.js').then(m => m.LogsPage));
+const LicensesPage = lazyView(() => import('./pages/logs-and-licenses.js').then(m => m.LicensesPage));
+
+function SessionFrame({ children, age }: { children: ReactNode; age?: boolean }) {
+  return (
+    <main className="session-gate">
+      <div className="session-frame">
+        <section className="session-panel">
+          <div className="session-brand">
+            <img src={appIcon} alt="" />
+            <strong>HentaiPark</strong>
+            {age && <span dir="ltr">18+</span>}
+          </div>
+          {children}
+        </section>
+      </div>
+    </main>
+  );
+}
 
 function SessionGate() {
   const [session, setSession] = useState<Session>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [token, setToken] = useState('');
-  const [ageConfirmed, setAgeConfirmed] = useState<boolean>();
-  const [initialSettings, setInitialSettings] = useState<Record<string, unknown>>();
+  const [snapshot, setSnapshot] = useState<Awaited<ReturnType<typeof api.settings>>>();
+  const initialSettings = snapshot?.settings;
+  const ageConfirmed = initialSettings ? initialSettings.ageConfirmed === true : undefined;
   const [check, setCheck] = useState(0);
+  const failedSettingsRead = useRef(false);
 
   useEffect(() => {
-    const recheck = () => setCheck((value) => value + 1);
+    const recheck = () => {
+      setSnapshot(undefined);
+      setCheck(value => value + 1);
+    };
     window.addEventListener('hp:recheck-session', recheck);
     return () => window.removeEventListener('hp:recheck-session', recheck);
   }, []);
 
   useEffect(() => {
-    if (!session?.authenticated) {
-      setAgeConfirmed(undefined);
-      setInitialSettings(undefined);
+    if (!session?.authenticated || session.locked) {
+      setSnapshot(undefined);
       return;
     }
-    if (session.locked) return;
     let live = true;
+    failedSettingsRead.current = false;
     void api
       .settings()
       .then(async (value) => {
         await setLanguage(String(value.settings.language ?? ''));
         if (live) {
-          setInitialSettings(value.settings);
-          setAgeConfirmed(value.settings.ageConfirmed === true);
+          setSnapshot(value);
+          const theme = resolveThemePreference(value.settings.theme);
+          setThemeMode(theme);
+          document.documentElement.dataset.theme = theme;
+          applySeedTheme(value.settings.seedColor as number | undefined, theme);
         }
       })
       .catch((reason) => {
-        if (live && session.locked !== true) setError(errorMessage(reason));
+        if (live && session.locked !== true) {
+          failedSettingsRead.current = true;
+          setError(errorMessage(reason));
+        }
       });
     return () => {
       live = false;
     };
-  }, [session?.authenticated, session?.locked, check]);
+  }, [session?.authenticated, session?.locked, session?.sessionId, check]);
 
   useEffect(() => {
     clearBrowseSessions();
+    sharedStateStore.reset();
   }, [session?.sessionId, session?.authenticated]);
 
+  const revision = useRef(0);
   const refresh = useCallback(() => {
+    const id = ++revision.current;
     setError(undefined);
-    void api.session
-      .get()
-      .then(setSession)
-      .catch((reason) => setError(errorMessage(reason)));
+    void api.session.get()
+      .then(value => {
+        if (id !== revision.current) return;
+        setSession(value);
+        // Reconnecting can return the same session ID. Retry a failed bootstrap read
+        // in that case too, without ever replaying a consent or credential submission.
+        if (failedSettingsRead.current && value.authenticated && !value.locked) {
+          failedSettingsRead.current = false;
+          setCheck(attempt => attempt + 1);
+        }
+      })
+      .catch(reason => { if (id === revision.current) setError(errorMessage(reason)); });
   }, []);
 
   useEffect(() => {
     refresh();
-    const expire = () =>
-      setSession((value) => (value ? { ...value, authenticated: false } : { sessionId: '', mode: 'server', authenticated: false }));
+    const expire = () => {
+      revision.current++;
+      setSnapshot(undefined);
+      setSession(value => value ? { ...value, authenticated: false } : { sessionId: '', mode: 'server', authenticated: false });
+    };
+    const rotated = () => {
+      setSession(undefined);
+      setSnapshot(undefined);
+      refresh();
+    };
     window.addEventListener('hp:unauthorized', expire);
+    window.addEventListener('hp:session-rotated', rotated);
     window.addEventListener('hp:retry-read', refresh);
     return () => {
+      revision.current++;
       window.removeEventListener('hp:unauthorized', expire);
+      window.removeEventListener('hp:session-rotated', rotated);
       window.removeEventListener('hp:retry-read', refresh);
     };
   }, [refresh]);
@@ -152,6 +204,9 @@ function SessionGate() {
     }
   };
 
+  if (!error && (!session || (session.authenticated && !session.locked && ageConfirmed === undefined))) {
+    return <main className="session-gate" role="status">{session ? t('正在读取实例设置') : t('正在连接实例')}</main>;
+  }
   if (session?.authenticated && session.locked === true) {
     return (
       <AppLockGate initialLocked onUnlock={refresh}>
@@ -165,95 +220,81 @@ function SessionGate() {
       <WebOnboarding
         initial={initialSettings}
         session={session}
-        onComplete={() => setInitialSettings((value) => ({ ...value, onboardingCompleted: true }))}
+        onComplete={setSnapshot}
       />
     );
   }
-  if (session?.authenticated && ageConfirmed === true) {
+  if (session?.authenticated && ageConfirmed === true && snapshot) {
     return (
-      <PreferencesProvider key={session.sessionId}>
-        <AppLockGate initialLocked={session.locked === true}>
-          <App mode={session.mode} />
-        </AppLockGate>
+      <PreferencesProvider key={session.sessionId} initial={snapshot}>
+        <SessionContents eventSequence={snapshot.eventSequence} />
       </PreferencesProvider>
     );
   }
   if (session?.authenticated) {
     return (
-      <main className="session-gate">
-        <section className="session-panel">
-          <div className="session-brand">
-            <img src={appIcon} alt="" />
-            <strong>HentaiPark</strong>
-          </div>
-          <h1>{ageConfirmed === false ? t('年龄与隐私确认') : t('正在读取实例设置')}</h1>
-          <p>{t('本实例包含仅供成年人浏览的内容。收藏、进度与后台任务由整个单用户实例共享；图片反搜上传仅用于本次查询。')}</p>
-          {ageConfirmed === false ? (
-            <button
-              className="primary-link"
-              disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                void api
-                  .updateSettings({ ageConfirmed: true })
-                  .then(() => setAgeConfirmed(true))
-                  .catch((reason) => setError(errorMessage(reason)))
-                  .finally(() => setBusy(false));
-              }}
-            >
-              {t('我已满18岁并继续')}
+      <SessionFrame age>
+        <h1>{ageConfirmed === false ? t('年龄与隐私确认') : t('读取或确认失败')}</h1>
+        <p>{t('本实例包含仅供成年人浏览的内容。收藏、进度与后台任务由整个单用户实例共享；图片反搜上传仅用于本次查询。')}</p>
+        {ageConfirmed === false ? (
+          <button
+            className="primary-link"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              void api
+                .updateSettings({ ageConfirmed: true })
+                .then(setSnapshot)
+                .catch((reason) => setError(errorMessage(reason)))
+                .finally(() => setBusy(false));
+            }}
+          >
+            {t('我已满18岁并继续')}
+          </button>
+        ) : null}
+        {error ? (
+          <StatusMessage tone="danger" title={t('读取或确认失败')}>
+            {error}
+            <button className="chip" onClick={() => { setError(undefined); setCheck(value => value + 1); }}>
+              {t('重试')}
             </button>
-          ) : null}
-          {error ? (
-            <StatusMessage tone="danger" title={t('读取或确认失败')}>
-              {error}
-              <button className="chip" onClick={refresh}>
-                {t('重试')}
-              </button>
-            </StatusMessage>
-          ) : null}
-        </section>
-      </main>
+          </StatusMessage>
+        ) : null}
+      </SessionFrame>
     );
   }
   return (
-    <main className="session-gate">
-      <section className="session-panel">
-        <div className="session-brand">
-          <img src={appIcon} alt="" />
-          <strong>HentaiPark</strong>
-        </div>
-        <h1>{session ? t('登录实例') : t('正在连接实例')}</h1>
-        <p>{t('当前页面地址会保留，认证后继续。')}</p>
-        {!session ? <p className="session-help">{t('请确认实例已启动且当前地址可访问。')}</p> : null}
-        {session ? (
-          <form onSubmit={(e) => void login(e)}>
-            <label>
-              {t('实例访问凭据')}
-              <input
-                type="password"
-                value={token}
-                onChange={(event) => setToken(event.target.value)}
-                autoComplete="current-password"
-                required={session.mode === 'server'}
-              />
-            </label>
-            <button className="primary-link" disabled={busy} type="submit">
-              {busy ? t('正在登录') : t('登录')}
-            </button>
-          </form>
-        ) : null}
-        {error ? (
-          <StatusMessage tone="danger" title={t('连接或认证失败')}>
-            {error}
-          </StatusMessage>
-        ) : null}
-      </section>
-    </main>
+    <SessionFrame>
+      <h1>{session ? t('登录实例') : t('连接或认证失败')}</h1>
+      <p>{t('当前页面地址会保留，认证后继续。')}</p>
+      {session ? (
+        <form onSubmit={(e) => void login(e)}>
+          <label>
+            {t('实例访问凭据')}
+            <input
+              type="password"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              autoComplete="current-password"
+              required={session.mode === 'server'}
+            />
+          </label>
+          <button className="primary-link" disabled={busy} type="submit">
+            {busy ? t('正在登录') : t('登录')}
+          </button>
+        </form>
+      ) : null}
+      {error ? (
+        <StatusMessage tone="danger" title={session ? t('连接或认证失败') : t('请确认实例已启动且当前地址可访问。')}>
+          {error}
+          {!session && <button className="chip" onClick={refresh}>{t('重试')}</button>}
+        </StatusMessage>
+      ) : null}
+    </SessionFrame>
   );
 }
 
-function WebOnboarding({ initial, session, onComplete }: { initial: Record<string, unknown>; session: Session; onComplete: () => void }) {
+function WebOnboarding({ initial, session, onComplete }: { initial: Record<string, unknown>; session: Session; onComplete: (next: Awaited<ReturnType<typeof api.settings>>) => void }) {
   const [step, setStep] = useState<'privacy' | 'interests'>('privacy');
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<{ message: string; categories: string[] } | null>(null);
@@ -292,13 +333,13 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
     setBusy(true);
     setFailure(null);
     try {
-      await api.updateSettings({
+      const next = await api.updateSettings({
         coverBlur: blur,
         appLockEnabled: lock,
         homeCategories: nextCategories,
         onboardingCompleted: true,
       });
-      onComplete();
+      onComplete(next);
     } catch (reason) {
       setFailure({ message: errorMessage(reason), categories: nextCategories });
     } finally {
@@ -307,101 +348,106 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
   };
 
   return (
-    <main className="session-gate">
-      <section className="session-panel">
-        <div className="session-brand">
-          <img src={appIcon} alt="" />
-          <strong>HentaiPark</strong>
-        </div>
-        <nav className="onboarding-steps" aria-label={t('设置分组')}>
-          <span aria-current={step === 'privacy' ? 'step' : undefined}>{t('隐私与安全')}</span>
-          <span aria-current={step === 'interests' ? 'step' : undefined}>{t('首页内容')}</span>
-        </nav>
-        {step === 'privacy' ? (
-          <>
-            <h1>{t('隐私与安全')}</h1>
-            <p>{t('先确认封面和应用锁偏好，之后可在“我的”中随时修改。')}</p>
-            <label className="settings-toggle">
-              <span>{t('模糊封面')}</span>
-              <input type="checkbox" role="switch" checked={blur} onChange={(event) => setBlur(event.target.checked)} />
+    <SessionFrame>
+      <nav className="onboarding-steps" aria-label={t('设置分组')}>
+        <span aria-current={step === 'privacy' ? 'step' : undefined}>{t('隐私与安全')}</span>
+        <span aria-current={step === 'interests' ? 'step' : undefined}>{t('首页内容')}</span>
+      </nav>
+      {step === 'privacy' ? (
+        <>
+          <h1>{t('隐私与安全')}</h1>
+          <p>{t('先确认封面和应用锁偏好，之后可在“我的”中随时修改。')}</p>
+          <label className="settings-toggle">
+            <span>{t('模糊封面')}</span>
+            <input type="checkbox" role="switch" checked={blur} onChange={(event) => setBlur(event.target.checked)} />
+          </label>
+          <label className="settings-toggle">
+            <span>{t('启用应用锁')}</span>
+            <input type="checkbox" role="switch" checked={lock} disabled={busy} onChange={(event) => {
+              setLock(event.target.checked);
+              setPinError('');
+              setPin('');
+            }} />
+          </label>
+          {showPin && (
+            <label>
+              {t('设置应用锁 PIN（推荐）')}
+              <input type="password" autoComplete="new-password" minLength={4} maxLength={64}
+                placeholder={t('至少 4 位字符')} value={pin} disabled={busy}
+                onChange={(event) => setPin(event.target.value)} />
             </label>
-            <label className="settings-toggle">
-              <span>{t('启用应用锁')}</span>
-              <input type="checkbox" role="switch" checked={lock} disabled={busy} onChange={(event) => {
-                setLock(event.target.checked);
-                setPinError('');
-                setPin('');
-              }} />
-            </label>
-            {showPin && (
-              <label>
-                {t('设置应用锁 PIN（推荐）')}
-                <input type="password" autoComplete="new-password" minLength={4} maxLength={64}
-                  placeholder={t('至少 4 位字符')} value={pin} disabled={busy}
-                  onChange={(event) => setPin(event.target.value)} />
-              </label>
-            )}
-            {pinError && <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>{pinError}</StatusMessage>}
-            <button className="primary-link" disabled={busy || (needsPin && pin.trim().length < 4)} onClick={() => void continuePrivacy()}>
-              {t('继续')}
+          )}
+          {pinError && <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>{pinError}</StatusMessage>}
+          <button className="primary-link" disabled={busy || (needsPin && pin.trim().length < 4)} onClick={() => void continuePrivacy()}>
+            {t('继续')}
+          </button>
+        </>
+      ) : (
+        <>
+          <h1>{t('首页内容')}</h1>
+          <p>{t('选择后会用于发现页的默认内容分类；也可以跳过。')}</p>
+          <div className="multi-pill-group" style={{ marginBottom: 20 }}>
+            {domainOrder.map((category) => {
+              const checked = categories.includes(category);
+              return (
+                <button
+                  key={category}
+                  type="button"
+                  className={`chip ${checked ? 'active' : ''}`}
+                  aria-pressed={checked}
+                  disabled={busy}
+                  onClick={() => {
+                    setFailure(null);
+                    setCategories((current) =>
+                      current.includes(category) ? current.filter((item) => item !== category) : [...current, category]
+                    );
+                  }}
+                >
+                  {t(categoryLabels[category] ?? category)}
+                </button>
+              );
+            })}
+          </div>
+          <div className="action-row">
+            <button className="chip" disabled={busy} onClick={() => { setFailure(null); setStep('privacy'); }}>
+              {t('上一步')}
             </button>
-          </>
-        ) : (
-          <>
-            <h1>{t('首页内容')}</h1>
-            <p>{t('选择后会用于发现页的默认内容分类；也可以跳过。')}</p>
-            <div className="multi-pill-group" style={{ marginBottom: 20 }}>
-              {domainOrder.map((category) => {
-                const checked = categories.includes(category);
-                return (
-                  <button
-                    key={category}
-                    type="button"
-                    className={`chip ${checked ? 'active' : ''}`}
-                    aria-pressed={checked}
-                    disabled={busy}
-                    onClick={() => {
-                      setFailure(null);
-                      setCategories((current) =>
-                        current.includes(category) ? current.filter((item) => item !== category) : [...current, category]
-                      );
-                    }}
-                  >
-                    {t(categoryLabels[category] ?? category)}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="action-row">
-              <button className="chip" disabled={busy} onClick={() => { setFailure(null); setStep('privacy'); }}>
-                {t('上一步')}
-              </button>
-              <button className="chip" disabled={busy} onClick={() => void finish([])}>
-                {t('跳过')}
-              </button>
-              <button className="primary-link" disabled={busy || categories.length === 0}
-                onClick={() => void finish(categories.length === domainOrder.length ? [] : categories)}>
-                {busy ? t('正在保存') : t('完成')}
-              </button>
-            </div>
-          </>
-        )}
-        {failure ? (
-          <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>
-            {failure.message}
-            <button className="chip" disabled={busy} onClick={() => void finish(failure.categories)}>
-              {t('重试')}
+            <button className="chip" disabled={busy} onClick={() => void finish([])}>
+              {t('跳过')}
             </button>
-          </StatusMessage>
-        ) : null}
-      </section>
-    </main>
+            <button className="primary-link" disabled={busy || categories.length === 0}
+              onClick={() => void finish(categories.length === domainOrder.length ? [] : categories)}>
+              {busy ? t('正在保存') : t('完成')}
+            </button>
+          </div>
+        </>
+      )}
+      {failure ? (
+        <StatusMessage tone="danger" title={t('操作未完成，请重试。')}>
+          {failure.message}
+          <button className="chip" disabled={busy} onClick={() => void finish(failure.categories)}>
+            {t('重试')}
+          </button>
+        </StatusMessage>
+      ) : null}
+    </SessionFrame>
   );
 }
 
-function App({ mode: _mode }: { mode: Session['mode'] }) {
+function SessionContents({ eventSequence }: { eventSequence?: number }) {
+  const { recheckAfterUnlock } = usePreferences();
+  return (
+    <AppLockGate onUnlock={recheckAfterUnlock}>
+      <App eventSequence={eventSequence} />
+    </AppLockGate>
+  );
+}
+
+function App({ eventSequence }: { eventSequence?: number }) {
+  const initialSequence = useRef(eventSequence);
   const language = useLanguage();
   const preferences = usePreferences();
+  const confirmed = preferences.confirmed.settings;
   const sourceNameVersion = useServerVersion(['plugin.installed']);
   const sourceNameState = useAsync(() => allPages(api.sources), [], undefined, { refreshKey: sourceNameVersion });
   const sourceNames = Object.fromEntries(
@@ -437,15 +483,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   });
 
   const setTheme = (next: 'light' | 'dark') => {
-    const previous = theme;
-    setThemeMode(next);
-    void api
-      .updateSettings({ theme: next })
-      .then((result) => setThemeMode(resolveThemePreference(result.settings.theme)))
-      .catch((error) => {
-        setThemeMode(previous);
-        window.dispatchEvent(new CustomEvent('hp:sync-error', { detail: errorMessage(error) }));
-      });
+    if (preferences.settings.theme !== next) void preferences.save({ theme: next });
   };
 
   const toggleNavigation = () =>
@@ -486,7 +524,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   const currentPath = location.split('?')[0]!.split('#')[0]!;
   const isConsuming = /^\/(?:read|watch)\//.test(currentPath);
 
-  useScrollRestoration(location, shared.incognito, !isConsuming);
+  useScrollRestoration(location, confirmed.incognito === true, !isConsuming);
   usePageLifecycle(
     useCallback((visible: boolean) => window.dispatchEvent(new CustomEvent('hp:page-visibility', { detail: { visible } })), []),
   );
@@ -501,7 +539,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     const root = document.documentElement;
     root.dataset.themeChanging = 'true';
     root.dataset.theme = theme;
-    root.dataset.coverBlur = String(shared.coverBlur);
+    root.dataset.coverBlur = String(confirmed.coverBlur === true);
     applySeedTheme(
       preferences.settings.seedColor as number | string | undefined,
       theme,
@@ -518,7 +556,24 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       if (secondFrame) cancelAnimationFrame(secondFrame);
       delete root.dataset.themeChanging;
     };
-  }, [theme, shared.coverBlur, preferences.settings.seedColor, isConsuming]);
+  }, [theme, confirmed.coverBlur, preferences.settings.seedColor, isConsuming]);
+
+  // Privacy and display preferences must not wait for a large library or offline queue.
+  useLayoutEffect(() => {
+    setThemeMode(resolveThemePreference(preferences.settings.theme));
+  }, [preferences.settings.theme]);
+
+  useLayoutEffect(() => {
+    void setLanguage(String(confirmed.language ?? '')).catch(error => setSyncError(errorMessage(error)));
+    if (confirmed.ageConfirmed === false) window.dispatchEvent(new Event('hp:recheck-session'));
+    const incognito = confirmed.incognito === true;
+    const notificationsEnabled = confirmed.notificationsEnabled === true;
+    const coverBlur = confirmed.coverBlur === true;
+    const previous = sharedStateStore.getSnapshot();
+    if (previous.incognito !== incognito || previous.notificationsEnabled !== notificationsEnabled || previous.coverBlur !== coverBlur) {
+      sharedStateStore.setState({ incognito, notificationsEnabled, coverBlur }, false);
+    }
+  }, [confirmed]);
 
   useEffect(() => {
     let live = true;
@@ -535,40 +590,13 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       running = true;
       const id = ++generation;
       try {
-        const [library, history, downloads, settings] = await Promise.all([
-          allPages(api.library),
-          allPages(api.history),
-          allPages(api.downloads),
-          api.settings(),
-        ]);
+        const [library, downloads] = await Promise.all([allPages(api.library), api.downloadSummary()]);
         if (!live || id !== generation) return;
-        void setLanguage(String(settings.settings.language ?? '')).catch((error) => setSyncError(errorMessage(error)));
-        configureCoverCache(Number(settings.settings.cacheLimitMb ?? 1024));
-        setThemeMode(resolveThemePreference(settings.settings.theme));
         sharedStateStore.setState(
           {
             collections: Object.fromEntries(library.map((item) => [workIdentityKey({ source: item.source, id: item.workId }), item])),
             collectionsReady: true,
-            downloads: Object.fromEntries(
-              downloads.map((item) => {
-                const key = downloadKey(item);
-                return [key, { key, status: item.status, updatedAt: Date.parse(item.updatedAt ?? '') || 0 }];
-              }),
-            ),
-            progress: Object.fromEntries(
-              history.map((item) => [
-                item.chapterId
-                  ? chapterIdentityKey({ source: item.source, workId: item.workId, chapterId: item.chapterId })
-                  : workIdentityKey({ source: item.source, id: item.workId }),
-                { position: item.position ?? 0, page: item.page ?? undefined, updatedAt: Date.parse(item.updatedAt ?? '') || 0 },
-              ]),
-            ),
-            incognito: settings.settings.incognito === true,
-            notificationsEnabled: settings.settings.notificationsEnabled === true,
-            blockedWords: Array.isArray(settings.settings.blockedWords)
-              ? settings.settings.blockedWords.filter((x): x is string => typeof x === 'string')
-              : [],
-            coverBlur: settings.settings.coverBlur === true,
+            ...downloads,
           },
           false,
         );
@@ -592,39 +620,67 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     window.addEventListener('languagechange', themeChanged);
 
     const changedTypes = new Set<string>();
-    const schedule = (event?: Event | { eventType: string }) => {
-      const evtType = event && 'eventType' in event ? event.eventType : 'sync.required';
-      if (evtType === 'download.telemetry') return;
-      changedTypes.add(evtType);
-      generation++;
+    const appearanceKeys = new Set(['theme', 'seedColor', 'language', 'desktopScale']);
+    let settingsVersion = 0;
+    let refreshShared = false;
+    let appearanceOnly = true;
+    const schedule = (event?: Event | { eventType: string; payload?: Record<string, unknown> }) => {
+      const update = event && 'eventType' in event ? event : undefined;
+      const type = update?.eventType ?? 'sync.required';
+      if (type === 'download.telemetry') return;
+      const { keys, version } = update?.payload ?? {};
+      const settings = type === 'account.updated' && Array.isArray(keys) && keys.length && typeof version === 'number';
+      changedTypes.add(type);
+
+      // Only ordinary settings patches carry both a version and a key list.
+      // Restores and unknown events still invalidate all shared data.
+      if (settings) {
+        settingsVersion = Math.max(settingsVersion, version);
+        if (!keys.every(key => appearanceKeys.has(key))) appearanceOnly = false;
+      } else {
+        appearanceOnly = false;
+        if (type !== 'chapter.progressed') {
+          refreshShared = true;
+          generation++;
+        }
+      }
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        const eventTypes = [...changedTypes];
+        const reload = refreshShared;
+        const detail = {
+          eventTypes: [...changedTypes],
+          settingsVersion: !reload && settingsVersion > 0 ? settingsVersion : undefined,
+          appearanceOnly,
+        };
         changedTypes.clear();
-        window.dispatchEvent(new CustomEvent('hp:server-update', { detail: { eventTypes } }));
-        void refresh();
+        settingsVersion = 0;
+        refreshShared = false;
+        appearanceOnly = true;
+        window.dispatchEvent(new CustomEvent('hp:server-update', { detail }));
+        if (reload) void refresh();
       }, 140);
     };
 
     const invalidateBrowse = () => clearBrowseSessions();
     window.addEventListener('hp:invalidate', invalidateBrowse);
 
+    const progress = () => schedule({ eventType: 'chapter.progressed' });
     const committed = (event: Event) => {
-      const detail = (event as CustomEvent<{ path?: string; keys?: unknown }>).detail;
-      const visualSettings = ['theme', 'seedColor', 'language', 'desktopScale'];
-      if (
-        detail?.path === '/api/v1/settings' &&
-        Array.isArray(detail.keys) &&
-        detail.keys.length > 0 &&
-        detail.keys.every((key) => typeof key === 'string' && visualSettings.includes(key))
-      ) {
+      const { path, keys, settingsVersion: version } =
+        (event as CustomEvent<{ path?: string; keys?: string[]; settingsVersion?: number }>).detail ?? {};
+      if (path === '/api/v1/settings' && keys?.length && typeof version === 'number') {
+        schedule({ eventType: 'account.updated', payload: { keys, version } });
+        if (!keys.every(key => appearanceKeys.has(key))) sharedStateStore.notifyOtherTabs();
         return;
       }
-      sharedStateStore.setState((value) => value);
-      schedule();
+      const historyOnly = /^\/api\/v1\/history(?:\/|$)/.test(path ?? '');
+      sharedStateStore.notifyOtherTabs(historyOnly);
+      if (historyOnly) progress();
+      else schedule();
     };
 
     window.addEventListener('hp:committed', committed);
+    window.addEventListener('hp:history-updated', progress);
     window.addEventListener('hp:invalidate', schedule);
     void refresh();
     const stop = subscribeEvents((event) => {
@@ -639,7 +695,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
         setNotice(t('订阅有新内容'));
       }
       schedule(event);
-    });
+    }, undefined, initialSequence.current);
 
     return () => {
       live = false;
@@ -649,6 +705,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       if (timer) clearTimeout(timer);
       stop();
       window.removeEventListener('hp:committed', committed);
+      window.removeEventListener('hp:history-updated', progress);
       window.removeEventListener('hp:invalidate', schedule);
     };
   }, []);
@@ -691,11 +748,62 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     setMobileOpen(false);
   }, []);
 
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || event.shiftKey ||
+          !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
+      if (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable]')) return;
+      if (document.querySelector('dialog[open],[aria-modal="true"]')) return;
+      event.preventDefault();
+      const field = [...document.querySelectorAll<HTMLInputElement>('.search-field > input')].find(input => input.getClientRects().length);
+      if (field) {
+        field.focus();
+        field.select();
+      } else navigate('/search#keyword');
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  }, [navigate]);
+
   const active = window.location.pathname.startsWith('/offline/')
     ? '/downloads'
     : window.location.pathname.startsWith('/search')
       ? '/search'
       : routes.find((route) => window.location.pathname.startsWith(route.path))?.path ?? '/discover';
+
+  const atHome = currentPath === '/' || currentPath === '/discover';
+  const navigationControls = (
+    <>
+      <button
+        type="button"
+        className="desktop-navigation-toggle"
+        aria-controls="mobile-navigation"
+        aria-expanded={!navigationCollapsed}
+        aria-label={t(navigationCollapsed ? '展开' : '收起') + ' ' + t('主导航')}
+        title={t(navigationCollapsed ? '展开' : '收起') + ' ' + t('主导航')}
+        onClick={toggleNavigation}
+      >
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M9 4v16" />
+          <path d={navigationCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'} />
+        </svg>
+      </button>
+      <button
+        id="navigation-toggle"
+        className="mobile-menu"
+        type="button"
+        aria-label={mobileOpen ? t('关闭导航') : t('打开导航')}
+        aria-expanded={mobileOpen}
+        aria-controls="mobile-navigation"
+        onClick={() => setMobileOpen(!mobileOpen)}
+      >
+        <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16" />
+        </svg>
+      </button>
+    </>
+  );
 
   const rootNavigation =
     /^\/(?:discover|domain(?:\/[^/?#]+)?|library|downloads|settings)?(?:[?#]|$)/.test(location) &&
@@ -737,13 +845,13 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                   </span>
                   <span className="brand-copy">
                     <strong>HentaiPark</strong>
-                    <small>{t('内容管理工作台')}</small>
                   </span>
                 </a>
                 <nav>
                   {[
-                    { label: '主导航', paths: ['/discover', '/library', '/downloads', '/settings'] },
-                    { label: '更多', paths: ['/search', '/tavern', '/sites', '/history', '/subscriptions', '/sources'] },
+                    { label: '主导航', paths: ['/discover', '/search', '/sites', '/tavern'] },
+                    { label: '我的', paths: ['/library', '/history', '/downloads', '/subscriptions'] },
+                    { label: '更多', paths: ['/sources', '/settings'] },
                   ].map((group) => (
                     <section className="navigation-group" key={group.label}>
                       <span className="nav-heading">{t(group.label)}</span>
@@ -782,38 +890,15 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
               </aside>
 
               <div className="main-column">
-                <header className="topbar">
-                  <button
-                    type="button"
-                    className="desktop-navigation-toggle"
-                    aria-controls="mobile-navigation"
-                    aria-expanded={!navigationCollapsed}
-                    aria-label={t(navigationCollapsed ? '展开' : '收起') + ' ' + t('主导航')}
-                    title={t(navigationCollapsed ? '展开' : '收起') + ' ' + t('主导航')}
-                    onClick={toggleNavigation}
-                  >
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-                      <rect x="3" y="4" width="18" height="16" rx="2" />
-                      <path d="M9 4v16" />
-                      <path d={navigationCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'} />
-                    </svg>
-                  </button>
-                  <button
-                    id="navigation-toggle"
-                    className="mobile-menu"
-                    type="button"
-                    aria-label={mobileOpen ? t('关闭导航') : t('打开导航')}
-                    aria-expanded={mobileOpen}
-                    aria-controls="mobile-navigation"
-                    onClick={() => setMobileOpen(!mobileOpen)}
-                  >
-                    <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-                      <path d="M4 6h16M4 12h16M4 18h16" />
-                    </svg>
-                  </button>
-                  <LocationTrail location={location} navigate={navigate} />
+                <DesktopScrollTop />
+                <header className={atHome ? 'home-status' : 'topbar'}>
+                  {!atHome && <>
+                    {navigationControls}
+                    <DesktopBack location={location} navigate={navigate} />
+                    <LocationTrail location={location} navigate={navigate} />
+                  </>}
                   <div className="top-actions">
-                    <a
+                    {!atHome && <a
                       className="workspace-search"
                       href="/search"
                       onClick={(event) => navigateClick(event, navigate, '/search')}
@@ -821,30 +906,9 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                     >
                       <NavigationIcon name="/search" />
                       <span>{t('搜索')}</span>
-                    </a>
+                      <kbd aria-hidden="true">{/Mac|iP(hone|ad)/.test(navigator.platform) ? '⌘ K' : 'Ctrl K'}</kbd>
+                    </a>}
                     <GlobalStatus syncError={syncError} navigate={navigate} />
-                    <a
-                      className="chip top-preference"
-                      href="/settings?section=appearance"
-                      onClick={(event) => navigateClick(event, navigate, '/settings?section=appearance')}
-                    >
-                      {languageNames[language]}
-                    </a>
-                    <button
-                      className="icon-button top-preference"
-                      aria-label={t('切换主题')}
-                      onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
-                    >
-                      {theme === 'light' ? t('深色') : t('浅色')}
-                    </button>
-                    <a
-                      className="avatar top-preference"
-                      aria-label={t('打开设置')}
-                      href="/settings"
-                      onClick={(event) => navigateClick(event, navigate, '/settings')}
-                    >
-                      {t('设置')}
-                    </a>
                   </div>
                 </header>
 
@@ -871,9 +935,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                     </StatusMessage>
                   ) : null}
                   <div id="page-content" tabIndex={-1}>
-                    <DesktopBack location={location} navigate={navigate} />
-                    <RouterSwitch location={location} navigate={navigate} />
-                    <DesktopScrollTop />
+                    <RouterSwitch location={location} navigate={navigate} homeMenu={atHome ? navigationControls : null} />
                   </div>
                 </main>
               </div>
@@ -897,8 +959,15 @@ function LocationTrail({ location, navigate }: { location: string; navigate: (ur
   const parts = path.split('/');
   const nested = ['source', 'work', 'read', 'watch', 'channel', 'post', 'album'].includes(parts[1] ?? '');
   const source = nested ? decodeURIComponent(parts[2] ?? '') : '';
-  const state = useAsync(() => (source ? api.source(source) : Promise.resolve(undefined)), [source]);
-  const category = parts[1] === 'domain' ? decodeURIComponent(parts[2] ?? '') : String(state.data?.manifest?.category ?? '');
+  const catalog = useContext(SourceCatalog);
+  const record = catalog.data?.find(item => item.source === source);
+  const fallback = !record && !catalog.loading ? source : '';
+  const state = useAsync(
+    signal => fallback ? api.source(fallback, signal) : Promise.resolve(undefined), [fallback],
+  );
+  const manifest = (record ?? state.data)?.manifest;
+  const name = manifest ? pluginText(manifest, String(manifest.name ?? source)) : source;
+  const category = parts[1] === 'domain' ? decodeURIComponent(parts[2] ?? '') : String(manifest?.category ?? '');
   const settingsSection = path === '/settings' ? new URLSearchParams(location.split('?')[1] ?? '').get('section') : null;
   const settingsTitle =
     settingsSection && Object.hasOwn(settingsSectionTitles, settingsSection)
@@ -910,7 +979,7 @@ function LocationTrail({ location, navigate }: { location: string; navigate: (ur
     (
       {
         domain: categoryLabels[category] ?? category,
-        source: String(state.data?.manifest?.name ?? source),
+        source: name,
         work: '作品详情',
         read: '阅读',
         watch: '播放',
@@ -955,7 +1024,7 @@ function LocationTrail({ location, navigate }: { location: string; navigate: (ur
       ) : null}
       {source && parts[1] !== 'source' ? (
         <span className="breadcrumb-parent">
-          {link('/source/' + encodeURIComponent(source), String(state.data?.manifest?.name ?? source))}
+          {link('/source/' + encodeURIComponent(source), name)}
           <span aria-hidden="true">/</span>
         </span>
       ) : null}
@@ -978,16 +1047,21 @@ function ConnectionNotice() {
       window.removeEventListener('offline', update);
     };
   }, []);
-  return online ? null : <aside className="instance-status" role="status">
-    {t('浏览器离线。已载入的页面可以查看，读取实例文件和保存更改需要重新连接。')}
-  </aside>;
+  return online ? null : (
+    <aside className="connection-notice" role="status">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+        <path d="M3 3l18 18M2 9a15 15 0 0 1 3-2M9 5.4A15 15 0 0 1 22 9M5 13a10 10 0 0 1 4-2M14 10.5q3 .6 5 2.5M8.5 16.5a5 5 0 0 1 6.5-.4M12 20h.01" />
+      </svg>
+      <span>{t('浏览器离线。已载入的页面可以查看，读取实例文件和保存更改需要重新连接。')}</span>
+    </aside>
+  );
 }
 
 function GlobalStatus({ syncError, navigate }: { syncError: string; navigate: (to: string) => void }) {
   const shared = useSharedState();
   const updates = useAsync(() => api.subscriptions({ limit: 1 }), []);
   const unread = Number(updates.data?.unreadCount ?? 0);
-  const pending = Object.values(shared.downloads).filter((task) => !['completed', 'cancelled'].includes(task.status)).length;
+  const pending = shared.pendingDownloads;
   return (
     <>
       {unread > 0 ? (
@@ -1023,9 +1097,7 @@ function NavLink({ route, active, navigate }: { route: Route; active: boolean; n
       aria-current={active ? 'page' : undefined}
       onClick={(event) => navigateClick(event, navigate, href)}
     >
-      <span aria-hidden="true" className="nav-icon">
-        <NavigationIcon name={route.path === '/tavern' ? '/library' : route.path} />
-      </span>
+      <NavigationIcon name={route.path} className="nav-icon" />
       <span className="nav-label">{t(route.label)}</span>
     </a>
   );
@@ -1059,7 +1131,7 @@ function MobileNav({
   );
 }
 
-function RouterSwitch({ location, navigate }: { location: string; navigate: (to: string) => void }) {
+function RouterSwitch({ location, navigate, homeMenu }: { location: string; navigate: (to: string) => void; homeMenu: ReactNode }) {
   const [path, search] = location.split('#')[0]!.split('?');
   const params = new URLSearchParams(search?.split('#')[0]);
   const query = params.get('q') ?? '';
@@ -1077,24 +1149,20 @@ function RouterSwitch({ location, navigate }: { location: string; navigate: (to:
   }));
 
   useEffect(() => {
-    setMountedRoots((prev) => ({
-      discover: prev.discover || isDiscoverRoot,
-      library: prev.library || isLibraryRoot,
-      downloads: prev.downloads || isDownloadsRoot,
-      settings: prev.settings || isSettingsRoot,
-    }));
+    const active = isDiscoverRoot ? 'discover' : isLibraryRoot ? 'library' : isDownloadsRoot ? 'downloads' : isSettingsRoot ? 'settings' : undefined;
+    if (active) setMountedRoots(prev => prev[active] ? prev : { ...prev, [active]: true });
   }, [isDiscoverRoot, isLibraryRoot, isDownloadsRoot, isSettingsRoot]);
 
   const isAnyRoot = isDiscoverRoot || isLibraryRoot || isDownloadsRoot || isSettingsRoot;
 
   return (
     <>
-      {mountedRoots.discover ? (
+      {mountedRoots.discover || isDiscoverRoot ? (
         <KeepAliveView active={isDiscoverRoot}>
-          <DiscoverPage navigate={navigate} />
+          <DiscoverPage navigate={navigate} homeMenu={homeMenu} />
         </KeepAliveView>
       ) : null}
-      {mountedRoots.library ? (
+      {mountedRoots.library || isLibraryRoot ? (
         <KeepAliveView active={isLibraryRoot}>
           <LibraryPage
             navigate={navigate}
@@ -1103,12 +1171,12 @@ function RouterSwitch({ location, navigate }: { location: string; navigate: (to:
           />
         </KeepAliveView>
       ) : null}
-      {mountedRoots.downloads ? (
+      {mountedRoots.downloads || isDownloadsRoot ? (
         <KeepAliveView active={isDownloadsRoot}>
           <DownloadsPage active={isDownloadsRoot} navigate={navigate} />
         </KeepAliveView>
       ) : null}
-      {mountedRoots.settings ? (
+      {mountedRoots.settings || isSettingsRoot ? (
         <KeepAliveView active={isSettingsRoot}>
           <SettingsPage navigate={navigate} />
         </KeepAliveView>
