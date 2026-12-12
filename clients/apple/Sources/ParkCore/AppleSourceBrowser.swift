@@ -167,6 +167,17 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
   private var ready = false
   private(set) var closed = false
   private var status = 200
+  // Navigation and fetch share the native retry budget. Forward only the response
+  // hints needed by that policy, never the document's cookies or other headers.
+  private var policyHeaders: [String: String] = [:]
+  private var challenged: Bool {
+    policyHeaders["cf-mitigated"]?.split(separator: ",").contains {
+      $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "challenge"
+    } == true
+  }
+  private var restricted: Bool {
+    status == 429 || (status >= 400 && policyHeaders["retry-after"] != nil) || challenged
+  }
   private var syncSession = false
   private var documentURL: URL?
   private var generation = 0
@@ -204,6 +215,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     reusable = false
     documentURL = nil
     status = 200
+    policyHeaders = [:]
     syncSession = !media && input["documentDomains"] == nil &&
       input["credentials"] as? String != "omit" && input["allowDocument"] as? Bool != false
     view.customUserAgent = input["userAgent"] as? String
@@ -349,7 +361,11 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
       close(#"{"error":"BLOCKED"}"#)
       return
     }
-    status = (response.response as? HTTPURLResponse)?.statusCode ?? 200
+    let http = response.response as? HTTPURLResponse
+    status = http?.statusCode ?? 200
+    for name in ["retry-after", "cf-mitigated"] {
+      policyHeaders[name] = http?.value(forHTTPHeaderField: name)
+    }
     decisionHandler(.allow)
   }
 
@@ -357,6 +373,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     generation += 1
     ready = false
     status = 200
+    policyHeaders = [:]
     if let job = current { complete(job.id, #"{"error":"CONNECTION"}"#) }
   }
 
@@ -369,8 +386,8 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
         if (document.contentType !== 'text/html') return null;
         const html = document.documentElement?.outerHTML || '';
         const selector = JSON.parse(payload).confirmation?.selector;
-        let confirmationRequired = false;
-        try { confirmationRequired = Boolean(selector && document.querySelector(selector)); }
+        let confirmationRequired = challenged;
+        try { confirmationRequired ||= Boolean(selector && document.querySelector(selector)); }
         catch { return JSON.stringify({error:'CONFIG'}); }
         const bytes = new TextEncoder().encode(html);
         if (bytes.length > 16777216) return JSON.stringify({error:'LIMIT'});
@@ -378,14 +395,18 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
         for (let i = 0; i < bytes.length; i += 32768)
           chunks.push(String.fromCharCode(...bytes.subarray(i, i + 32768)));
         return JSON.stringify({status, url:location.href, confirmationRequired,
-          headers:{'content-type':'text/html; charset=utf-8'},bodyBase64:btoa(chunks.join(''))});
+          headers:{'content-type':'text/html; charset=utf-8',...policyHeaders},bodyBase64:btoa(chunks.join(''))});
         """#
-      webView.callAsyncJavaScript(script, arguments: ["status": status, "payload": job.payload],
+      webView.callAsyncJavaScript(script, arguments: ["status": status, "payload": job.payload,
+                                  "policyHeaders": policyHeaders, "challenged": challenged],
                                   in: nil, in: .defaultClient) { [weak self] result in
         guard let self, !self.closed, self.generation == version, self.queue.first?.id == job.id else { return }
         if let raw = try? result.get() as? String {
           self.current = self.queue.removeFirst()
           self.finishRead(job.id, raw)
+        } else if self.restricted {
+          // A non-HTML error page or failed DOM extraction must not trigger another GET.
+          self.rejectDocument(blocked: false, confirmation: self.challenged)
         } else {
           self.ready = true
           self.runNext()
@@ -395,7 +416,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     }
     guard media else { ready = true; runNext(); return }
     let version = generation
-    let missingBootstrap = status == 404 && webView.url == bootstrapURL
+    let missingBootstrap = status == 404 && webView.url == bootstrapURL && !restricted
     let inspect = #"""
       const html = document.documentElement?.outerHTML || '';
       if (status === 403 && /cf-error-details/i.test(html) &&
@@ -409,8 +430,8 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
                                 in: nil, in: .defaultClient) { [weak self] result in
       guard let self, !self.closed, version == self.generation else { return }
       let state = try? result.get() as? String
-      if state == "confirm" || state == "blocked" || (self.status >= 400 && !missingBootstrap) {
-        self.rejectDocument(blocked: state == "blocked", confirmation: state == "confirm")
+      if self.restricted || state == "confirm" || state == "blocked" || (self.status >= 400 && !missingBootstrap) {
+        self.rejectDocument(blocked: state == "blocked", confirmation: self.challenged || state == "confirm")
         return
       }
       guard state == "ready" else { self.close(#"{"error":"BLOCKED"}"#); return }
@@ -429,7 +450,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     for job in pending {
       guard let input = try? JSONSerialization.jsonObject(with: Data(job.payload.utf8)) as? [String: Any],
             let target = input["url"] as? String else { job.completion(#"{"error":"CONFIG"}"#); continue }
-      let response: [String: Any] = ["url": target, "status": status,
+      let response: [String: Any] = ["url": target, "status": status, "headers": policyHeaders,
         "firewallBlocked": blocked, "confirmationRequired": confirmation, "bodyBase64": ""]
       let bytes = try? JSONSerialization.data(withJSONObject: response)
       job.completion(bytes.map { String(decoding: $0, as: UTF8.self) } ?? #"{"error":"BLOCKED"}"#)
@@ -437,15 +458,18 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+    if restricted { rejectDocument(blocked: false, confirmation: challenged); return }
     close(#"{"error":"CONNECTION"}"#)
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
                withError error: Error) {
+    if restricted { rejectDocument(blocked: false, confirmation: challenged); return }
     close(#"{"error":"CONNECTION"}"#)
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    if restricted { rejectDocument(blocked: false, confirmation: challenged); return }
     close(#"{"error":"NETWORK"}"#)
   }
 
@@ -453,6 +477,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
     const p = JSON.parse(payload);
     const controller = globalThis.controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), p.timeoutMs || 30000);
+    let restrictedResponse;
     try {
       const redirect = p.redirect === 'error' ? 'manual' : 'follow';
       const r = await fetch(p.url, {
@@ -463,6 +488,13 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
       if (redirect === 'manual' &&
           (r.type === 'opaqueredirect' || [301,302,303,307,308].includes(r.status))) {
         return JSON.stringify({error:'BLOCKED'});
+      }
+      const challenged = r.headers.get('cf-mitigated')?.split(',').some(value => value.trim().toLowerCase() === 'challenge') === true;
+      let confirmationRequired = challenged && p.allowConfirmation !== false;
+      if (r.status === 429 || (r.status >= 400 && r.headers.has('retry-after')) || challenged) {
+        // A truncated body cannot turn an explicit cooldown into a transport retry.
+        restrictedResponse = {status:r.status, url:r.url, headers:Object.fromEntries(r.headers),
+          bodyBase64:'', confirmationRequired};
       }
       const reader = r.body?.getReader();
       const chunks = [];
@@ -486,8 +518,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
       const contentType = r.headers.get('content-type') || '';
       const html = /^text\/html\b/i.test(contentType);
       const selector = p.confirmation?.selector;
-      let confirmationRequired = false;
-      if (html && selector && body.length <= 2097152) {
+      if (!confirmationRequired && html && selector && body.length <= 2097152) {
         const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"'\s]+)/i.exec(contentType)?.[1];
         let decoder;
         try { decoder = new TextDecoder(charset); }
@@ -500,6 +531,7 @@ final class AppleSourceBrowser: SourceBrowser, @unchecked Sendable {
       return JSON.stringify({status:r.status, url:r.url, headers:Object.fromEntries(r.headers),
         bodyBase64:btoa(body), confirmationRequired});
     } catch (error) {
+      if (restrictedResponse) return JSON.stringify(restrictedResponse);
       return JSON.stringify({error:error.name === 'AbortError' ? 'RECEIVE_TIMEOUT' : 'NETWORK'});
     } finally { clearTimeout(timer); }
     """#

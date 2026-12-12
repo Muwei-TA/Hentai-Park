@@ -62,8 +62,14 @@ public sealed class ImagePipeline
         throw new InvalidDataException();
     }
 
-    private static bool Retryable(Exception error) => error is HttpRequestException or IOException or
-        SourceError { Code: "NETWORK" or "TIMEOUT" or "HTTP" or "PARSE" };
+    private static bool Retryable(Exception error) => error switch
+    {
+        HttpRequestException http => http.StatusCode != System.Net.HttpStatusCode.TooManyRequests &&
+            !ParkHttpService.IsAuthenticationFailure(http),
+        IOException => true,
+        SourceError { SuppressAutomaticRetry: false, Status: not 429, Code: "NETWORK" or "TIMEOUT" or "HTTP" or "PARSE" } => true,
+        _ => false,
+    };
 
     public async Task<byte[]> FetchImageBytesAsync(
         SourceManifest? source,

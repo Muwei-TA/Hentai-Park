@@ -101,50 +101,41 @@ public sealed class ParkHttpService : IDisposable
                               (methodStr == "POST" && readOnlyPost && bodyBytes is not null && !options.TryGetProperty("bodyBase64", out _) && !options.TryGetProperty("multipart", out _));
 
         var maxAttempts = isSafeRetryable && !replay ? 3 : 1;
-        Exception? lastFailure = null;
-
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        ParkHttpResponse res;
+        bool stop;
+        for (var attempt = 1; ; attempt++)
         {
             try
             {
-                var res = await ExecuteWithRedirectGuardAsync(
+                (res, stop) = await ExecuteWithRedirectGuardAsync(
                     partition, declaredDomains, targetUri, methodStr, customHeaders, bodyBytes, contentType,
                     followRedirects, responseType, timeoutMs, pinnedConnectIp, ct, replay).ConfigureAwait(false);
-
-                if (isSafeRetryable && attempt < maxAttempts && res.Status is 502 or 503 or 504)
-                {
-                    await Task.Delay(attempt * 300, ct).ConfigureAwait(false);
-                    continue;
-                }
-
-                // Auto browser fallback on Cloudflare / 403 / 429 for HTTPS same-domain bodyless GET/HEAD
-                if (!replay && networkMode == "auto" &&
-                    followRedirects &&
-                    pinnedConnectIp is null &&
-                    methodStr is "GET" or "HEAD" &&
-                    bodyBytes is null &&
-                    targetUri.Scheme == Uri.UriSchemeHttps &&
-                    PublicAddressValidator.HostInDomains(targetUri.Host, declaredDomains) &&
-                    (res.Status is 403 or 429 || LooksLikeCloudflareChallenge(res)) &&
-                    BrowserFallbackHandler is not null)
-                {
-                    var fallback = await BrowserFallbackHandler(partition, targetUri, declaredDomains, ct).ConfigureAwait(false);
-                    if (fallback is not null) return fallback;
-                }
-
-                return res;
             }
-            catch (SourceError se) when (isSafeRetryable && attempt < maxAttempts && IsTransientReason(se))
+            catch (SourceError se) when (attempt < maxAttempts && IsTransientReason(se))
             {
-                lastFailure = se;
                 await Task.Delay(attempt * 300, ct).ConfigureAwait(false);
+                continue;
             }
+
+            // 先将限流、明确等待和确认页面原样交给插件。只有用户同意后宿主才可重放一次读取。
+            if (stop) return res;
+            if (attempt >= maxAttempts || res.Status is not (502 or 503 or 504)) break;
+            await Task.Delay(attempt * 300, ct).ConfigureAwait(false);
         }
 
-        throw lastFailure ?? new SourceError("NETWORK", "网络请求失败");
+        // 普通 403 保留原有浏览器回退。回调失败不应重新发起整轮原生请求。
+        if (res.Status == 403 && !replay && networkMode == "auto" &&
+            followRedirects && pinnedConnectIp is null && methodStr is "GET" or "HEAD" &&
+            bodyBytes is null && targetUri.Scheme == Uri.UriSchemeHttps &&
+            PublicAddressValidator.HostInDomains(targetUri.Host, declaredDomains) &&
+            BrowserFallbackHandler is { } fallback)
+        {
+            return await fallback(partition, targetUri, declaredDomains, ct).ConfigureAwait(false) ?? res;
+        }
+        return res;
     }
 
-    private async Task<ParkHttpResponse> ExecuteWithRedirectGuardAsync(
+    private async Task<(ParkHttpResponse Response, bool Stop)> ExecuteWithRedirectGuardAsync(
         string partition,
         IReadOnlyList<string> declaredDomains,
         Uri initialUri,
@@ -235,16 +226,18 @@ public sealed class ParkHttpService : IDisposable
                         new Dictionary<string, string> { ["host"] = currentUri.Host },
                         diagnostics: new Dictionary<string, string> { ["host"] = currentUri.Host, ["transport"] = "native", ["reason"] = "CONNECT_TIMEOUT" });
                 }
-                catch (AuthenticationException)
+                catch (Exception error) when (error is AuthenticationException ||
+                    error is HttpRequestException http && IsAuthenticationFailure(http))
                 {
                     throw new SourceError("NETWORK", "TLS 证书校验失败",
                         diagnostics: new Dictionary<string, string> { ["host"] = currentUri.Host, ["transport"] = "native", ["reason"] = "TLS_CERTIFICATE" });
                 }
                 catch (HttpRequestException hre)
                 {
-                    var terminated = hre.InnerException?.Message.Contains("Connection terminated during handshake", StringComparison.OrdinalIgnoreCase) == true;
+                    var terminated = HandshakeTerminated(hre);
                     throw new SourceError("NETWORK", "{host}: 无法连接（{error}）",
                         new Dictionary<string, string> { ["host"] = currentUri.Host, ["error"] = hre.HttpRequestError.ToString() },
+                        status: (int?)hre.StatusCode,
                         diagnostics: new Dictionary<string, string>
                         {
                             ["host"] = currentUri.Host,
@@ -305,8 +298,11 @@ public sealed class ParkHttpService : IDisposable
                             currentHeaders = safeCopy;
                         }
 
-                        currentUri = nextUri;
-                        continue;
+                        if (!resp.Headers.Contains("Retry-After"))
+                        {
+                            currentUri = nextUri;
+                            continue;
+                        }
                     }
 
                     var rawBytes = await ReadBoundedBytesAsync(resp.Content, maxBytes: 24 * 1024 * 1024, ct).ConfigureAwait(false);
@@ -318,7 +314,9 @@ public sealed class ParkHttpService : IDisposable
                         ? Convert.ToBase64String(rawBytes)
                         : DecodeResponseText(rawBytes, resp.Content.Headers.ContentType?.CharSet);
 
-                    return new ParkHttpResponse(code, headersOut, bodyOut, currentUri.AbsoluteUri);
+                    var stop = StopsAutomaticRetry(resp) || code is 403 or 503 && HasChallengeMarker(
+                        responseType == "base64" ? Encoding.ASCII.GetString(rawBytes, 0, Math.Min(rawBytes.Length, ChallengeSampleBytes)) : bodyOut);
+                    return (new ParkHttpResponse(code, headersOut, bodyOut, currentUri.AbsoluteUri), stop);
                 }
             }
             throw new SourceError("NETWORK", "网络请求异常中止");
@@ -337,7 +335,14 @@ public sealed class ParkHttpService : IDisposable
     {
         using var response = await OpenMediaAsync(HttpMethod.Get, uri, headers, ct, followRedirects).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
-            throw new SourceError("HTTP", "站点返回 HTTP {status}", new Dictionary<string, string> { ["status"] = ((int)response.StatusCode).ToString() }, status: (int)response.StatusCode);
+        {
+            var status = (int)response.StatusCode;
+            throw new SourceError("HTTP", "站点返回 HTTP {status}", new Dictionary<string, string> { ["status"] = status.ToString() }, status: status)
+            {
+                SuppressAutomaticRetry = StopsAutomaticRetry(response) ||
+                    status is 403 or 503 && await HasMediaChallengeAsync(response, ct).ConfigureAwait(false),
+            };
+        }
         return await ReadBoundedBytesAsync(response.Content, maxBytes, ct).ConfigureAwait(false);
     }
 
@@ -363,6 +368,7 @@ public sealed class ParkHttpService : IDisposable
             var code = (int)resp.StatusCode;
             if (code is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is { } loc)
             {
+                if (followRedirects && resp.Headers.Contains("Retry-After")) return resp;
                 resp.Dispose();
                 if (!followRedirects) throw new SourceError("BLOCKED", "重定向地址不被允许");
                 var next = loc.IsAbsoluteUri ? loc : new Uri(currentUri, loc);
@@ -552,13 +558,51 @@ public sealed class ParkHttpService : IDisposable
         return Encoding.UTF8.GetString(bytes);
     }
 
-    private static bool LooksLikeCloudflareChallenge(ParkHttpResponse res) =>
-        res.Status is 403 or 503 &&
-        (res.Headers.ContainsKey("cf-mitigated") ||
-         res.Body.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase) ||
-         res.Body.Contains("__cf_chl_opt", StringComparison.OrdinalIgnoreCase));
+    private static bool StopsAutomaticRetry(HttpResponseMessage response) =>
+        response.StatusCode == HttpStatusCode.TooManyRequests ||
+        response.Headers.Contains("Retry-After") || response.Headers.Contains("cf-mitigated");
+
+    private const int ChallengeSampleBytes = 8192;
+
+    private static bool HasChallengeMarker(string text) =>
+        text.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("__cf_chl_opt", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<bool> HasMediaChallengeAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        // 只检查当前 403/503 错误响应的开头，不重新请求，也不等待完整错误页。
+        int limit = (int)Math.Min(response.Content.Headers.ContentLength ?? ChallengeSampleBytes, ChallengeSampleBytes);
+        if (limit == 0) return false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(500);
+        var prefix = new byte[limit];
+        int count = 0;
+        try
+        {
+            var stream = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
+            while (count < limit)
+            {
+                int read = await stream.ReadAsync(prefix.AsMemory(count), deadline.Token).ConfigureAwait(false);
+                if (read == 0) break;
+                count += read;
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is IOException or HttpRequestException or OperationCanceledException)
+        {
+            // 慢响应也检查实际读到的前缀，不覆盖原始 HTTP 状态。
+        }
+        ct.ThrowIfCancellationRequested();
+        return count > 0 && HasChallengeMarker(Encoding.ASCII.GetString(prefix, 0, count));
+    }
+
+    private static bool HandshakeTerminated(HttpRequestException error) =>
+        error.InnerException?.Message.Contains("Connection terminated during handshake", StringComparison.OrdinalIgnoreCase) == true;
+
+    internal static bool IsAuthenticationFailure(HttpRequestException error) =>
+        error.InnerException is AuthenticationException && !HandshakeTerminated(error);
 
     private static bool IsTransientReason(SourceError err) =>
+        err.Code is "NETWORK" or "TIMEOUT" && !err.SuppressAutomaticRetry && err.Status != 429 &&
         err.Diagnostics.TryGetValue("reason", out var r) &&
         r is "CONNECTION" or "CONNECT_TIMEOUT" or "RECEIVE_TIMEOUT" or "TLS_HANDSHAKE_TERMINATED";
 

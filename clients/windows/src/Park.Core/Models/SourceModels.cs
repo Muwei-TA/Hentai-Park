@@ -9,6 +9,8 @@ public sealed class SourceError : Exception
     public string RawMessage { get; }
     public IReadOnlyDictionary<string, string> Params { get; }
     public int? Status { get; }
+    // 限流或确认响应不能触发外层自动换源；保留原错误码和状态，用户仍可手动重试。
+    public bool SuppressAutomaticRetry { get; init; }
     public string? Url { get; }
     public IReadOnlyDictionary<string, string> Diagnostics { get; }
 

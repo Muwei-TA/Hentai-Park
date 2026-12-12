@@ -547,7 +547,23 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 }
             }
             override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse) {
-                if (request.isForMainFrame && (request.url.toString() == view.url || request.url.toString() == entry.documentRequest)) entry.documentStatus = response.statusCode
+                val url = request.url.toString()
+                if (!request.isForMainFrame || (url != view.url && url != entry.documentRequest)) return
+                entry.documentStatus = response.statusCode
+                if (!entry.loading && !entry.refreshing) return
+                val terminal = terminalDocumentError(url, response.statusCode, response.responseHeaders) ?: return
+                // An entry runs one read at a time. Don't drain the queue into a failed
+                // page, including when it was only the media session's bootstrap.
+                val active = entry.reads.keys.firstOrNull() ?: return
+                entry.loading = false
+                entry.refreshing = false
+                entry.ready = false
+                val uri = request.url
+                if (uri.scheme == "https" && uri.port in listOf(-1, 443) && uri.userInfo == null &&
+                    allowedHost(uri.host.orEmpty(), entry.documentDomains)) {
+                    active.complete(terminal)
+                } else active.complete("{\"error\":\"BLOCKED\"}")
+                view.stopLoading()
             }
             override fun onPageFinished(view: WebView, url: String) {
                 if (entry.refreshing && !entry.loading) {
@@ -650,8 +666,19 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             .put("headers", JSONObject()).put("bodyBase64", "").put("firewallBlocked", true).toString())
     }
 
-    private fun requireConfirmation(input: JSONObject, result: CompletableFuture<String>, status: Int) {
-        result.complete(JSONObject().put("status", status).put("url", input.getString("url"))
+    private fun terminalDocumentError(url: String, status: Int, headers: Map<String, String>?): String? {
+        fun header(name: String) = headers?.entries?.firstOrNull { it.key.equals(name, true) }?.value
+        val retryAfter = header("retry-after")
+        val challenge = header("cf-mitigated")?.split(',')?.any { it.trim().equals("challenge", true) } == true
+        if (!challenge && status != 429 && (status < 400 || retryAfter == null)) return null
+        val forwarded = JSONObject()
+        if (retryAfter != null) forwarded.put("retry-after", retryAfter)
+        return JSONObject().put("status", status).put("url", url).put("headers", forwarded)
+            .put("bodyBase64", "").put("confirmationRequired", challenge).toString()
+    }
+
+    private fun requireConfirmation(input: JSONObject, result: CompletableFuture<String>, status: Int, url: String = input.getString("url")) {
+        result.complete(JSONObject().put("status", status).put("url", url)
             .put("headers", JSONObject()).put("bodyBase64", "").put("confirmationRequired", true).toString())
     }
 
@@ -727,10 +754,14 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
             $firewallCheck
             const html = document.documentElement?.outerHTML || '';
             if (firewallBlocked($status, html)) return 403;
-            if (/(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
-                verificationTitle(document.title)) return null;
+            if (verificationTitle(document.title)) return 'confirm';
+            if (/(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html)) {
+                return JSON.stringify({_needsChallenge:true,url:location.href,status:$status});
+            }
             const gate = ${JSONObject.quote(gate)};
-            if (gate && document.querySelector(gate)) return null;
+            if (gate && document.querySelector(gate)) {
+                return JSON.stringify({_needsConfirmation:true,url:location.href,status:$status});
+            }
             const bytes = new TextEncoder().encode(html);
             if (bytes.length > 16777216) return null;
             let raw = ''; for (let i=0; i<bytes.length; i+=32768) raw += String.fromCharCode(...bytes.subarray(i,i+32768));
@@ -738,9 +769,11 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         })()""".trimIndent()
         entry.view.evaluateJavascript(script) { raw ->
             if (result.isDone) return@evaluateJavascript
-            if (raw == "403" && entry.generation == generation && entry.view.url == currentUrl) {
-                completeBlocked(input, result)
-                return@evaluateJavascript
+            if (entry.generation == generation && entry.view.url == currentUrl) {
+                when (raw) {
+                    "403" -> return@evaluateJavascript completeBlocked(input, result)
+                    "\"confirm\"" -> return@evaluateJavascript requireConfirmation(input, result, status)
+                }
             }
             val payload = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull()
             val value = payload?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -748,12 +781,96 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 fallback(); return@evaluateJavascript
             }
             entry.documentConsumed = true
+            if (value.optBoolean("_needsChallenge") || value.optBoolean("_needsConfirmation")) {
+                handlePrompt(entry, input, domains, result, value, input.optBoolean("allowConfirmation", true),
+                    input.optBoolean("allowChallenge", true), currentDocument = true)
+                return@evaluateJavascript
+            }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) runCatching {
                 value.put("cookies", org.json.JSONArray(entry.view.siteSessionCookies(currentUrl)))
                 value.put("userAgent", entry.view.settings.userAgentString)
             }
             result.complete(value.toString())
         }
+    }
+
+    private fun handlePrompt(
+        entry: Entry, input: JSONObject, domains: org.json.JSONArray, result: CompletableFuture<String>,
+        prompt: JSONObject, allowConfirmation: Boolean, allowChallenge: Boolean, currentDocument: Boolean,
+    ) {
+        val challenge = prompt.optBoolean("_needsChallenge")
+        val target = prompt.optString("url", input.getString("url"))
+        val uri = runCatching { Uri.parse(target) }.getOrNull()
+        if (uri == null || !uri.scheme.equals("https", true) || uri.port !in listOf(-1, 443) ||
+            uri.userInfo != null || !allowedHost(uri.host.orEmpty(), domains)) {
+            result.complete("{\"error\":\"BLOCKED\"}")
+            return
+        }
+        fun unconfirmed() = requireConfirmation(input, result, prompt.optInt("status", 200), target)
+        fun recover() = fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = false)
+        val confirmation = input.optJSONObject("confirmation")?.takeIf { it.optJSONObject("auto") != null }
+        if (input.optString("method", "GET") != "GET" || (challenge && !allowChallenge) ||
+            (!challenge && (!allowConfirmation || confirmation == null))) {
+            unconfirmed()
+            return
+        }
+        val task = PageTask(domains, result, {
+            if (challenge) {
+                waitForChallenge(entry, input, result, ::recover)
+            } else if (confirmation != null) {
+                runDeclarativeConfirmation(entry.view, target, confirmation, handler, { closed || result.isDone }) { confirmed ->
+                    if (!closed && !result.isDone) {
+                        if (confirmed) recover() else unconfirmed()
+                    }
+                }
+            }
+        }, { error ->
+            if (error == "CANCELLED" || error == "BLOCKED") result.complete("{\"error\":\"$error\"}")
+            else unconfirmed()
+        })
+        // A gate already in the document needs no second GET to discover it.
+        if (currentDocument || (!challenge && entry.ready && entry.view.url == target)) task.run()
+        else navigateForTask(entry, target, task)
+    }
+
+    private fun waitForChallenge(
+        entry: Entry, input: JSONObject, result: CompletableFuture<String>, recover: () -> Unit,
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + 22_000L
+        var stableSince = 0L
+        var stableGeneration = -1L
+        fun poll() {
+            if (closed || result.isDone) return
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                requireConfirmation(input, result, entry.documentStatus)
+                return
+            }
+            val generation = entry.generation
+            entry.view.evaluateJavascript("""(() => {
+              $firewallCheck
+              const html = document.documentElement?.outerHTML || '';
+              if (firewallBlocked(${entry.documentStatus}, html)) return 403;
+              const challenge = /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
+                verificationTitle(document.title);
+              return document.readyState === 'complete' && html.length > 200 && !challenge;
+            })()""") { value ->
+                if (closed || result.isDone) return@evaluateJavascript
+                if (value == "403" && generation == entry.generation) {
+                    completeBlocked(input, result)
+                    return@evaluateJavascript
+                }
+                if (value == "true" && generation == entry.generation && entry.ready) {
+                    if (stableGeneration != generation) { stableSince = 0L; stableGeneration = generation }
+                    if (stableSince == 0L) stableSince = SystemClock.elapsedRealtime()
+                    if (SystemClock.elapsedRealtime() - stableSince >= 500) {
+                        recover()
+                        return@evaluateJavascript
+                    }
+                } else stableSince = 0L
+                handler.postDelayed(::poll, 250)
+            }
+        }
+        poll()
     }
 
     private fun fetch(
@@ -780,88 +897,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
         pendingTasks[token] = { payload ->
             if (!closed && !result.isDone) {
                 val obj = runCatching { JSONObject(payload) }.getOrNull()
-                if (obj != null && obj.optBoolean("_needsChallenge") && allowChallenge) {
-                    val target = input.optString("url")
-                    val targetUri = runCatching { Uri.parse(target) }.getOrNull()
-                    if (targetUri != null && targetUri.scheme.equals("https", true) && allowedHost(targetUri.host.orEmpty(), domains)) {
-                        val task = PageTask(domains, result, {
-                            val deadline = SystemClock.elapsedRealtime() + 22_000L
-                            var stableSince = 0L
-                            var stableGeneration = -1L
-                            fun poll() {
-                                if (closed || result.isDone) return
-                                if (SystemClock.elapsedRealtime() >= deadline) {
-                                    fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false)
-                                    return
-                                }
-                                val generation = entry.generation
-                                entry.view.evaluateJavascript("""(() => {
-                                  $firewallCheck
-                                  const html = document.documentElement?.outerHTML || '';
-                                  if (firewallBlocked(${entry.documentStatus}, html)) return 403;
-                                  const challenge = /(?:window\.)?_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html) ||
-                                    verificationTitle(document.title);
-                                  return document.readyState === 'complete' && html.length > 200 && !challenge;
-                                })()""") { value ->
-                                    if (closed || result.isDone) return@evaluateJavascript
-                                    if (value == "403" && generation == entry.generation) {
-                                        completeBlocked(input, result)
-                                        return@evaluateJavascript
-                                    }
-                                    if (value == "true" && generation == entry.generation) {
-                                        if (stableGeneration != generation) { stableSince = 0L; stableGeneration = generation }
-                                        if (stableSince == 0L) stableSince = SystemClock.elapsedRealtime()
-                                        if (SystemClock.elapsedRealtime() - stableSince >= 500) {
-                                            fetch(entry, input, domains, result, allowConfirmation, allowChallenge = false)
-                                            return@evaluateJavascript
-                                        }
-                                    } else stableSince = 0L
-                                    handler.postDelayed(::poll, 250)
-                                }
-                            }
-                            poll()
-                        }, { err -> result.complete("{\"error\":\"$err\"}") })
-                        navigateForTask(entry, target, task)
-                    } else result.complete("{\"error\":\"BLOCKED\"}")
-                } else if (obj != null && obj.optBoolean("_needsConfirmation") && confirmation != null && !allowConfirmation) {
-                    result.complete(JSONObject().put("status", obj.optInt("status", 200))
-                        .put("url", obj.optString("url"))
-                        .put("headers", JSONObject().put("content-type", "text/html"))
-                        .put("bodyBase64", "").put("confirmationRequired", true).toString())
-                } else if (obj != null && obj.optBoolean("_needsConfirmation") && confirmation != null) {
-                    val gateUrl = obj.optString("url")
-                    val gateUri = runCatching { Uri.parse(gateUrl) }.getOrNull()
-                    if (gateUri != null && gateUri.scheme.equals("https", true) && allowedHost(gateUri.host.orEmpty(), domains)) {
-                        val confirmTask = PageTask(
-                            domains,
-                            result,
-                            {
-                                runDeclarativeConfirmation(
-                                    entry.view,
-                                    gateUrl,
-                                    confirmation,
-                                    handler,
-                                    { closed || result.isDone },
-                                ) { confirmed ->
-                                    if (!closed && !result.isDone) {
-                                        if (confirmed) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
-                                        else result.complete(JSONObject().put("status", obj.optInt("status", 200))
-                                            .put("url", gateUrl).put("headers", JSONObject().put("content-type", "text/html"))
-                                            .put("bodyBase64", "").put("confirmationRequired", true).toString())
-                                    }
-                                }
-                            },
-                            { _ -> if (!closed && !result.isDone) fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge) },
-                        )
-                        val currentUrl = entry.view.url.orEmpty()
-                        if (entry.ready && currentUrl == gateUrl) {
-                            confirmTask.run()
-                        } else {
-                            navigateForTask(entry, gateUrl, confirmTask)
-                        }
-                    } else {
-                        fetch(entry, input, domains, result, allowConfirmation = false, allowChallenge = allowChallenge)
-                    }
+                if (obj != null && (obj.optBoolean("_needsChallenge") || obj.optBoolean("_needsConfirmation"))) {
+                    handlePrompt(entry, input, domains, result, obj, allowConfirmation, allowChallenge, currentDocument = false)
                 } else if (obj != null && obj.has("status")) {
                     if (credentials != "omit" && WebViewFeature.isFeatureSupported(WebViewFeature.GET_COOKIE_INFO)) {
                         val finalUrl = obj.optString("url")
@@ -909,11 +946,21 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                 const timer = setTimeout(() => ac.abort(), $timeoutMs);
                 const init = {method:p.method, headers:p.headers || {}, credentials:${JSONObject.quote(credentials)}, redirect:${JSONObject.quote(redirect)}, referrerPolicy:'strict-origin-when-cross-origin', signal:ac.signal};
                 if (p.body !== null && p.body !== undefined) init.body = p.body;
+                let limited = null;
                 fetch(p.url, init).then(async r => {
                   if (init.redirect === 'manual' &&
                       (r.type === 'opaqueredirect' || [301,302,303,307,308].includes(r.status))) {
                     bridge.finish(token, JSON.stringify({error:'BLOCKED'}));
                     return;
+                  }
+                  if (r.headers.get('cf-mitigated')?.split(',').some(v => v.trim().toLowerCase() === 'challenge')) {
+                    r.body?.cancel().catch(() => {});
+                    bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:{},bodyBase64:'',confirmationRequired:true}));
+                    return;
+                  }
+                  if (r.status === 429 || (r.status >= 400 && r.headers.has('retry-after'))) {
+                    // Keep the original status even if reading the error body fails.
+                    limited = {status:r.status,url:r.url,headers:Object.fromEntries(r.headers.entries()),bodyBase64:''};
                   }
                   const reader = r.body?.getReader();
                   const chunks = [];
@@ -939,18 +986,17 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                   }
                   const isHtml = ctype.includes('text/html');
                   const title = isHtml && /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1];
-                  const marked = r.headers.get('cf-mitigated') === 'challenge' ||
-                    (isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html));
-                  if ((title && verificationTitle(title)) || (marked && p.method !== 'GET')) {
+                  const marked = isHtml && /_cf_chl_opt\s*=|\bid\s*=\s*["'](?:challenge-form|cf-challenge-running)["']/i.test(html);
+                  const canChallenge = ${if (allowChallenge && input.optString("method", "GET") == "GET") "true" else "false"};
+                  if ((title && verificationTitle(title)) || (marked && !canChallenge)) {
                     bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:{},bodyBase64:'',confirmationRequired:true}));
                     return;
                   }
-                  if (${if (allowChallenge && input.optString("method", "GET") == "GET") "true" else "false"} &&
-                      marked) {
-                    bridge.finish(token, JSON.stringify({_needsChallenge:true}));
+                  if (!limited && marked) {
+                    bridge.finish(token, JSON.stringify({_needsChallenge:true,status:r.status,url:p.url}));
                     return;
                   }
-                  if (gateSelector && ctype.includes('text/html') && bytes.length <= 2097152) {
+                  if (!limited && gateSelector && isHtml && bytes.length <= 2097152) {
                     const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'text/html');
                     if (doc.querySelector(gateSelector)) {
                       bridge.finish(token, JSON.stringify({_needsConfirmation:true, url:r.url, status:r.status}));
@@ -960,7 +1006,8 @@ private class AndroidSourceBrowser(private val context: Context) : SourceBrowser
                   let raw = '';
                   for (let i = 0; i < bytes.length; i += 32768) raw += String.fromCharCode(...bytes.subarray(i, i + 32768));
                   bridge.finish(token, JSON.stringify({status:r.status,url:r.url,headers:Object.fromEntries(r.headers.entries()),bodyBase64:btoa(raw)}));
-                }).catch(e => bridge.finish(token, JSON.stringify({error:e?.name === 'AbortError' ? 'RECEIVE_TIMEOUT' : e?.message === 'LIMIT' ? 'LIMIT' : 'NETWORK'})))
+                }).catch(e => bridge.finish(token, JSON.stringify(limited ||
+                  {error:e?.name === 'AbortError' ? 'RECEIVE_TIMEOUT' : e?.message === 'LIMIT' ? 'LIMIT' : 'NETWORK'})))
                   .finally(() => { requests.delete(token); clearTimeout(timer); });
                 return 'PENDING';
               } catch (_) {
